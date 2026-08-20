@@ -1,0 +1,178 @@
+Phase 1 - Discovery
+
+Goal: Understand current implementation only.
+
+use: Architecture Agent
+Runtime Agent
+Config Agent
+Claude Agent
+
+
+prompt:
+Explore only.
+
+Do not generate code.
+Do not generate new architecture.
+Do not propose improvements.
+
+Produce:
+
+1. Current Anthropic client flow
+2. Current config loading
+3. Current prompt assembly
+4. Current skill loading
+5. Current tool routing
+6. Current logging
+
+Maximum 1 page summary per area.
+
+create a implementation-report.md as a output 
+
+-----------------
+
+Phase 2 - Gap Analysis
+
+use: Review Agent
+Security Agent
+Prompt Agent
+
+Input: output from phase 1
+
+prompt:
+Compare current implementation against:
+
+- Context layering
+- Router based loading
+- Skill based loading
+- Token efficient prompting
+
+Do not generate code.
+
+Generate only:
+
+Current State
+Target State
+Gap
+Priority
+
+-----------------------
+
+Phase 3 - Architecture Design
+
+use: Synthesizer Agent
+
+Input: output from phase 1 & 2
+
+prompt: Create implementation plan.
+
+Must use:
+
+Current Anthropic client.
+Current agents.
+Current conventions.
+
+Do not introduce new agent types.
+
+Generate:
+
+Step 1
+Step 2
+Step 3
+Step 4
+
+For each:
+- classes affected
+- configs affected
+- risk
+- effort
+
+-------------------------
+
+Phase 4 - Incremental Code Generation
+
+Story 1
+
+Config Loader
+
+Prompt:
+Implement only Step 1.
+
+Load:
+
+Org Rules
+Project Rules
+
+using:
+
+Path
+Files.readString
+ClasspathResource
+
+Do not implement router.
+Do not implement logging.
+Do not implement token monitoring.
+
+Limit changes to:
+- application.yml
+- ClaudeProperties
+- ContextLoader
+
+
+
+Story 2
+
+Router
+
+Prompt:
+Implement only router.
+
+Input:
+attached file, implement step 2 alone
+
+ignore step 1(already implemented), step 3, step 4
+
+Return:
+
+Router classes only.
+
+
+
+Story 3
+
+Skill Loading
+
+Prompt:
+Implement loading:
+
+skills
+modes
+
+based on router json.
+
+
+
+Story 4
+
+Logging
+
+Prompt:
+
+Implement logging only.
+
+No routing changes.
+No context loading changes.
+
+
+
+Implement in this order:
+1. Config Loader
+2. Rule Layering
+3. Context Builder
+4. Router
+5. Dynamic Skill Loading
+6. Dynamic Mode Loading
+7. Confidence Fallback
+8. Token Logging
+9. Context Dump
+10. Fingerprint Version Check
+11. Structured Logging

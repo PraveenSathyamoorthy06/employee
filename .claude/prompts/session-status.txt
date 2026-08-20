@@ -1,0 +1,29 @@
+Use this when the user asks for the current session status.
+
+Goal:
+- Report the current session's token usage and memory usage so far.
+- Summarize what has been used in the active session without guessing or inventing numbers.
+
+Available data sources:
+- Current session memory and chat context in the active workspace session.
+- The local session store for turn history and usage metadata when available.
+
+Instructions:
+1. Check the current session context first.
+2. If the session store exposes turn-level or token-level metadata, report it exactly.
+3. If the data is unavailable, say what is unknown instead of fabricating values.
+4. Separate the summary into:
+   - Token usage so far
+   - Memory usage so far
+   - Session notes / active context
+   - Confidence level: exact / estimated / unavailable
+
+Example response format:
+- Token usage so far: exact/estimated/unavailable
+- Memory usage so far: exact/estimated/unavailable
+- Session notes: brief summary of the active context and recent topic changes
+- Confidence: exact, estimated, or unavailable
+
+Important:
+- Do not invent token counts or memory totals.
+- If there is no explicit usage metric exposed by the environment, say that the exact usage is unavailable and describe the observable session state instead.

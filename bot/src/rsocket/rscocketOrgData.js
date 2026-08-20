@@ -86,6 +86,8 @@ function App() {
 
   const eventQueueRef = useRef([])
   const flushTimerRef = useRef(null)
+  const messagesRef = useRef(null)
+  const messagesEndRef = useRef(null)
 
   useEffect(() => onConnectionStatusChange(setConnectionStatus), [])
 
@@ -114,6 +116,16 @@ function App() {
   useEffect(() => () => {
     if (flushTimerRef.current) clearTimeout(flushTimerRef.current)
   }, [])
+
+  useEffect(() => {
+    if (messagesEndRef.current) {
+      try {
+        messagesEndRef.current.scrollIntoView({ behavior: 'smooth' })
+      } catch (e) {
+        messagesEndRef.current.scrollIntoView()
+      }
+    }
+  }, [messages])
 
   const toggleExpanded = (id) => {
     setExpandedIds((current) => {
@@ -324,7 +336,10 @@ function App() {
               </div>
             </div>
 
-            <div className="messages">
+            {isLoading && (
+              <div className="loading-indicator">Loading organization data…</div>
+            )}
+            <div className="messages" ref={messagesRef}>
               {messages.map((message) => {
                 const isIntermediate = message.kind === 'intermediate'
                 const isExpanded = expandedIds.has(message.id)
@@ -349,6 +364,7 @@ function App() {
                   </div>
                 )
               })}
+              <div ref={messagesEndRef} />
             </div>
 
             <div className="quick-actions">

@@ -1,0 +1,563 @@
+Below is a refined and structured version of your proposal while preserving all original concepts, implementation intent, scalability goals, and operational considerations.
+
+Anthropic Context Management, Routing & Observability Design
+Objective
+
+Enhance the current Anthropic client implementation without introducing additional agents, conventions, or unnecessary complexity.
+
+The goal is to:
+
+Dynamically load organizational and project guidance files.
+Build a layered context system.
+Enable scalable skill routing.
+Improve observability and debugging.
+Validate prompt injection correctness.
+Handle configuration failures safely.
+Keep the final Anthropic call simple by sending a single assembled system context.
+Step 1: Load Configurations as Anthropic System Context
+Configuration
+
+Move all configurable rule locations into application.yml to support environment-specific deployments.
+
+ai:
+  org-rules-path: ../.claude
+  project-rules-path: classpath:prompts
+
+
+Example configuration class:
+
+@ConfigurationProperties("ai")
+public record ClaudeProperties(
+    String orgRulesPath,
+    String projectRulesPath
+) {}
+
+Context Loading
+
+Load all required instruction files before making the Anthropic request.
+
+Path claudeRoot = Paths.get(properties.orgRulesPath());
+
+String claudeMd =
+        Files.readString(
+                claudeRoot.resolve("CLAUDE.md"));
+
+String employeeSearchSkill =
+        Files.readString(
+                claudeRoot.resolve("skills")
+                          .resolve("employee-search.md"));
+
+
+Build a consolidated system prompt:
+
+String finalContext =
+        claudeMd +
+        "\n\n" +
+        employeeSearchSkill;
+
+
+Persist the exact prompt for troubleshooting.
+
+Files.writeString(
+        Path.of("logs/final-context.txt"),
+        finalContext);
+
+Key Notes
+Project-Specific Rules
+
+Load from:
+
+classpath:prompts
+
+
+Useful for:
+
+Backend-specific rules
+Project conventions
+Domain instructions
+Environment-independent prompts
+Shared Organization Rules
+
+Load from:
+
+../.claude
+
+
+Useful for:
+
+Multi-project standards
+Shared business policies
+Enterprise guardrails
+Centralized skill definitions
+
+This separation prevents duplication across repositories.
+
+Step 2: Layered Context Architecture
+
+Instead of maintaining a single large prompt, organize instructions using hierarchical rule layers.
+
+Recommended Hierarchy
+Org Rules
+    ↓
+Business Unit Rules
+    ↓
+Project Rules
+    ↓
+Agent Rules
+    ↓
+User Request
+
+
+Alternative logical grouping:
+
+1. Project-level Rules
+2. Team-level Rules
+3. Org-level Rules
+4. Runtime Environment Rules
+
+Context Assembly Strategy
+
+Create a dedicated context builder.
+
+String finalContext =
+        contextBuilder.buildContext(
+                request,
+                selectedSkill,
+                selectedMode);
+
+
+The Anthropic client should receive only the final assembled system prompt.
+
+Benefits
+
+✅ Easier maintenance
+
+✅ Independent rule ownership
+
+✅ Environment-specific customization
+
+✅ Better prompt governance
+
+✅ Supports future skill expansion
+
+Context Sources
+Source 1: Classpath Resources
+src/main/resources/prompts
+
+
+Use for:
+
+Project instructions
+Domain rules
+Stable prompts
+
+Load using:
+
+ResourceLoader
+
+
+or
+
+ClassPathResource
+
+Source 2: External Configuration Directory
+../.claude
+
+
+Use for:
+
+Shared frontend/backend standards
+Cross-project governance
+Organizational memory
+Skill catalogs
+Routing rules
+
+Load using:
+
+Files.readString(...)
+
+Exception Handling Requirements
+
+All file loading should be centralized and protected with robust error handling.
+
+Failures to Cover
+Permission Denied
+AccessDeniedException
+
+
+Possible causes:
+
+Missing file permissions
+Container restrictions
+File Locked
+FileSystemException
+
+
+Possible causes:
+
+Another process editing file
+CI/CD update in progress
+File Not Found
+NoSuchFileException
+
+
+Possible causes:
+
+Incorrect configuration
+Missing deployment artifact
+Encoding Issues
+MalformedInputException
+
+
+Possible causes:
+
+Non UTF-8 files
+Corrupted prompt files
+Network Drive Unavailable
+IOException
+
+
+Possible causes:
+
+Shared drive outage
+Mounted volume unavailable
+Recommendation
+
+Create a reusable utility:
+
+PromptContent readPrompt(Path file);
+
+
+This utility should:
+
+Handle all exceptions
+Produce consistent logging
+Return fallback content when appropriate
+Prevent Anthropic request failures caused by prompt loading issues
+Step 3: Introduce Router-Based Context Selection
+
+Instead of maintaining hard-coded routing logic, introduce a lightweight classifier step.
+
+Directory Structure
+.claude/
+└── router/
+    ├── intent-taxonomy.md
+    ├── skill-catalog.md
+    ├── mode-catalog.md
+    └── routing-rules.md
+
+Router Model Responsibility
+
+Use a small/fast model to classify the request.
+
+Expected structured output:
+
+{
+  "intent": "analytics",
+  "mode": "analysis",
+  "skills": [
+    "workforce-analytics"
+  ],
+  "tools": [
+    "get_department_info"
+  ],
+  "contexts": [
+    "employee-data",
+    "analytics"
+  ],
+  "confidence": 80.0
+}
+
+Backend Flow
+Router Call
+
+User Request
+
+↓
+
+Router LLM
+
+↓
+
+Structured Classification JSON
+
+Context Resolution
+
+Backend loads:
+
+.claude/modes/*.md
+.claude/skills/*.md
+.claude/contexts/*.md
+.claude/guardrails/*.md
+
+
+Then builds:
+
+Org Rules
++ Project Rules
++ Selected Skill
++ Selected Mode
++ Selected Context
++ Guardrails
++ User Request
+
+
+↓
+
+Main Anthropic reasoning call
+
+Confidence-Based Fallback
+
+Suggested threshold:
+
+Confidence >= 90
+
+
+Use primary skill.
+
+Confidence < 90
+
+
+Add fallback skills.
+
+Example:
+
+{
+  "skills": [
+    "employee-search",
+    "general-assistant"
+  ]
+}
+
+Benefits
+
+✅ More scalable
+
+✅ Easily auditable
+
+✅ No hard-coded keyword trees
+
+✅ Easier onboarding of new skills
+
+✅ Independent rule evolution
+
+Step 4: Context Size Verification
+
+Track prompt growth to avoid unexpected token consumption.
+
+log.info(
+    "Loaded CLAUDE Context Size = {} chars",
+    systemPrompt.length());
+
+
+Additional recommendation:
+
+log.info(
+    "Loaded CLAUDE Context Size = {} chars (~{} tokens)",
+    systemPrompt.length(),
+    estimatedTokens);
+
+Why
+
+Helps detect:
+
+Context explosion
+Duplicate rule loading
+Misconfigured imports
+Unexpected prompt growth
+Step 5: Prompt Fingerprint Validation
+
+Add a mandatory version marker to validate correct prompt injection.
+
+Configuration Example
+ai:
+  rules-version: employee-ai-v1
+
+
+Add to system rules:
+
+rules-version: employee-ai-v1
+
+Validation Test
+
+Ask the model:
+
+What rules-version are you currently using?
+
+
+Expected:
+
+employee-ai-v1
+
+
+Future version:
+
+employee-ai-v7
+
+
+Response should reflect the latest loaded rule set.
+
+Benefits
+
+✅ Confirms prompt file loading
+
+✅ Detects stale deployments
+
+✅ Detects cache issues
+
+✅ Simplifies production troubleshooting
+
+Step 6: Improve Operational Logging
+
+Current logs are difficult to compare and trace.
+
+Adopt structured workflow-oriented logs that clearly indicate execution order.
+
+Before Router Call
+log.info("""
+╔════════════════ ROUTER REQUEST ════════════════╗
+║ User Query Size : {}
+║ Router Rules    : Loaded
+║ Taxonomy        : Loaded
+╚════════════════════════════════════════════════╝
+""",
+userMessage.length());
+
+After Router Response
+log.info("""
+╔════════════════ ROUTER RESULT ═════════════════╗
+║ Intent       : {}
+║ Mode         : {}
+║ Skills       : {}
+║ Confidence   : {}
+╚════════════════════════════════════════════════╝
+""",
+intent,
+mode,
+skills,
+confidence);
+
+Before Anthropic Call
+log.info("""
+╔════════════ CLAUDE REQUEST ════════════════════╗
+║ Context Size      : {}
+║ Selected Skill    : {}
+║ Selected Mode     : {}
+║ Guardrails Loaded : {}
+║ Rules Version     : {}
+╚════════════════════════════════════════════════╝
+""",
+systemPrompt.length(),
+selectedSkill,
+selectedMode,
+guardrails,
+rulesVersion);
+
+Context Persistence
+
+Always save the final context used.
+
+Files.writeString(
+        Path.of("logs/final-context.txt"),
+        finalContext);
+
+
+This should represent the exact content sent to Anthropic.
+
+Edge Cases & Implementation Tips
+Avoid Duplicate Rule Injection
+
+While merging contexts:
+
+Org Rules
++
+Project Rules
++
+Skill Rules
+
+
+deduplicate identical content blocks.
+
+Maximum Context Protection
+
+Track:
+
+Character count
+Token estimates
+Number of loaded files
+
+Fail early if limits are exceeded.
+
+Graceful Degradation
+
+If a non-critical skill file is unavailable:
+
+Continue request processing
++
+Log warning
+
+
+Do not fail the entire request.
+
+Rule Loading Cache
+
+Frequently accessed files should be cached.
+
+Benefits:
+
+Lower IO overhead
+Faster requests
+Reduced filesystem dependency
+
+Use checksum-based reloads when files change.
+
+Auditability
+
+Log loaded files:
+
+CLAUDE.md
+employee-search.md
+analytics.md
+guardrails.md
+
+
+This helps immediately identify why a response behaved a specific way.
+
+Recommended Final Architecture
+User Request
+      │
+      ▼
+ Router LLM
+      │
+      ▼
+ Structured JSON
+      │
+      ▼
+ Context Builder
+      │
+      ├── Org Rules
+      ├── BU Rules
+      ├── Project Rules
+      ├── Skill Rules
+      ├── Mode Rules
+      ├── Guardrails
+      ├── Context Files
+      │
+      ▼
+ Final System Prompt
+      │
+      ▼
+ Prompt Size Validation
+      │
+      ▼
+ Prompt Fingerprint Validation
+      │
+      ▼
+ Main Anthropic Call
+      │
+      ▼
+ Structured Observability Logs
+
+Overall Recommendation
+
+This approach is highly scalable because it keeps the Anthropic client simple while moving complexity into a configurable context-building layer. The router-based pattern, layered rule hierarchy, fingerprint validation, and structured observability together provide a maintainable enterprise-grade architecture that is easier to audit, troubleshoot, and extend as skills, projects, and organizational requirements grow.

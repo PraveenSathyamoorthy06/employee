@@ -1,0 +1,43 @@
+## Plan: Implementation Report (Discovery)
+
+TL;DR: Evidence-backed summary of current implementation (Anthropic client flow, config loading, prompt assembly, skill loading, tool routing, logging). Findings are drawn from the Java backend and frontend client files.
+
+**1. Current Anthropic client flow**
+- **Summary:** The backend constructs Anthropic requests using the Anthropic SDK client (`AnthropicOkHttpClient.fromEnv()`), sends `MessageCreateParams` (with model, maxTokens, messages, and tools), and calls `client.messages().create(...)`. The server runs iterative agentic loops: handle `TOOL_USE` by executing tools and feeding results back into the message list; final answer returned when `stop_reason` maps to END_TURN or MAX_TOKENS. Streaming is implemented by bridging blocking SDK calls into a Reactor `Flux` and emitting `AgentStreamEvent`s.
+- **Evidence:** [agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java)
+- **Entry/endpoints:** RSocket stream entrypoint in [agents/src/main/java/com/northstar/employee/controller/AgentStreamController.java](agents/src/main/java/com/northstar/employee/controller/AgentStreamController.java) and HTTP metadata endpoints in [agents/src/main/java/com/northstar/employee/controller/AnthropicController.java](agents/src/main/java/com/northstar/employee/controller/AnthropicController.java).
+
+**2. Current config loading**
+- **Summary:** Guardrails are loaded from a classpath JSON resource `anthropic/guardrails.json` by `GuardrailLoader` at component construction time; compact guardrails are exposed as a single string. Application-level defaults (model and allowed models) are in `application.yml` under `anthropic.*` and are injected via `@Value` into services. Frontend fetch paths are configured in `bot/src/claude/config.js`.
+- **Evidence:** [agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java](agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java), [agents/src/main/resources/anthropic/guardrails.json](agents/src/main/resources/anthropic/guardrails.json), [agents/src/main/resources/application.yml](agents/src/main/resources/application.yml), [bot/src/claude/config.js](bot/src/claude/config.js)
+
+**3. Current prompt assembly**
+- **Summary:** Prompt assembly is lightweight and performed at request time: a compact guardrail string (if present) is added as an ASSISTANT-role message prefixed with "Guardrails: ", then an initial USER-role message is created containing the selected department plus the user prompt. Tools (from `ToolRegistry.toApiTools()`) are attached to `MessageCreateParams` before sending. Helper methods: `initialUserMessage`, `decomposeTopics`, `generateReply`, and `generateReplyStream` in `AgenticLoopService`.
+- **Evidence:** [agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java)
+- **Frontend:** client fetches guardrails and tool metadata and uses RSocket streaming via [bot/src/rsocket/agentStreamClient.js](bot/src/rsocket/agentStreamClient.js).
+
+**4. Current skill loading**
+- **Summary:** "Skills" in the repo appear as .claude skill files, but runtime "capabilities" are implemented as Spring `Tool` components. `ToolRegistry` discovers all `Tool` beans via constructor injection of `List<Tool>` and exposes them to the Claude API as tool definitions. The frontend requests token-trimmed tool metadata from `/api/anthropic/tool-metadata`.
+- **Evidence:** [.claude/skills](.claude/skills) files (repo metadata), [agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java](agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java), [agents/src/main/java/com/northstar/employee/controller/AnthropicController.java](agents/src/main/java/com/northstar/employee/controller/AnthropicController.java), [bot/src/claude/toolMetadataCache.js](bot/src/claude/toolMetadataCache.js)
+
+**5. Current tool routing**
+- **Summary:** Runtime routing is handled entirely in `ToolRegistry.execute`: incoming `tool_use` blocks (from the Claude response) specify a tool name; `ToolRegistry` looks up the corresponding `Tool` bean by name and invokes `Tool.execute(inputMap)`. Inputs are converted from `JsonValue` to Java types. Unknown tools return an error result. Tool definitions are created via `toApiTool` and attached to requests so the model knows tool metadata.
+- **Evidence:** [agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java](agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java)
+
+**6. Current logging**
+- **Summary:** All major components use SLF4J (`LoggerFactory.getLogger`) at the class level. Logging levels and console pattern (including an MDC `requestId` key) are configured in `application.yml`. The code logs at `info`, `debug`, `warn`, and `error` levels across controllers, services, and tool execution paths; streaming emits progress-level events and uses logs for tool dispatch and results.
+- **Evidence:** [agents/src/main/resources/application.yml](agents/src/main/resources/application.yml), log usage in [agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java), [agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java](agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java), [agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java](agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java)
+
+**Validation (quick checks)**
+1. Confirm `AnthropicOkHttpClient.fromEnv()` resolves (env vars present) and client is constructed at service instantiation. (See AgenticLoopService constructor.)
+2. Curl `/api/anthropic/guardrails` and `/api/anthropic/tool-metadata` to verify guardrail string and tool metadata are served.
+3. Run a local prompt via RSocket client (`bot` app) to observe stream event sequence (TOOL_CALL -> TOOL_RESULT -> ASSISTANT_TEXT -> END_TURN).
+
+**Files to inspect next (priority)**
+- [agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java)
+- [agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java](agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java)
+- [agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java](agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java)
+- [agents/src/main/resources/anthropic/guardrails.json](agents/src/main/resources/anthropic/guardrails.json)
+- [bot/src/rsocket/agentStreamClient.js](bot/src/rsocket/agentStreamClient.js)
+
+Saved to `/memories/session/plan.md` for handoff and iterative refinement.

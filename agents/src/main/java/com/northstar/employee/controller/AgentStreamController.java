@@ -12,7 +12,7 @@ import reactor.core.publisher.Flux;
 /**
  * RSocket-over-WebSocket counterpart of {@code POST /api/organization/generate-reply}: streams
  * every intermediate agentic-loop step to the client instead of only the final answer. Runs on
- * the embedded RSocket server (see {@code spring.rsocket.server.*} in application.properties),
+ * the embedded RSocket server (see {@code spring.rsocket.server.*} in application.yml),
  * separate from the Tomcat/MVC server backing the rest of this controller package.
  */
 @Controller

@@ -17,7 +17,12 @@ import com.northstar.employee.model.AgentReplyResponse;
 import com.northstar.employee.model.AgentStreamEvent;
 import com.northstar.employee.enums.StopReason;
 import com.northstar.employee.tool.ToolRegistry;
+import com.northstar.employee.config.ContextBuilder;
+import com.northstar.employee.config.ContextLoader;
+import com.northstar.employee.service.RouterService;
 import com.northstar.employee.tool.ToolResult;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -47,6 +52,10 @@ public class AgenticLoopService {
 
   private final AnthropicClient client;
   private final ToolRegistry toolRegistry;
+  private final ContextLoader contextLoader;
+  private final ContextBuilder contextBuilder;
+  private final RouterService routerService;
+  private final MemorySummarizer memorySummarizer;
   private final String model;
   private final List<String> allowedModels;
   private long workflowInputTokens = 0L;
@@ -55,10 +64,18 @@ public class AgenticLoopService {
  
   public AgenticLoopService(
       ToolRegistry toolRegistry,
-      @Value("${anthropic.model:claude-opus-5}") String model,
-      @Value("${anthropic.models:claude-opus-5}") String modelsCsv) {
+      ContextLoader contextLoader,
+      ContextBuilder contextBuilder,
+      RouterService routerService,
+      MemorySummarizer memorySummarizer,
+      @Value("${claude.model}") String model,
+      @Value("${claude.models}") String modelsCsv) {
     this.client = AnthropicOkHttpClient.fromEnv();
     this.toolRegistry = toolRegistry;
+    this.contextLoader = contextLoader;
+    this.contextBuilder = contextBuilder;
+    this.routerService = routerService;
+    this.memorySummarizer = memorySummarizer;
     this.model = model;
     this.allowedModels = Arrays.stream(modelsCsv.split(","))
         .map(String::trim)
@@ -100,12 +117,50 @@ public class AgenticLoopService {
     log.info("Starting agentic loop for department='{}'", selectedDepartment);
     log.debug("Prompt for agentic loop: {}", prompt);
 
+    com.northstar.employee.tool.RouterResponse routerResponse = routerService.classify(prompt);
+    String selectedSkill = routerResponse.skills().isEmpty() ? "employee-search" : routerResponse.skills().get(0);
+    String selectedMode = routerResponse.mode();
+    String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode);
+    long estimatedTokens = contextBuilder.estimateTokenCount(systemContext);
+    if (contextBuilder.exceedsSafeLimit(systemContext)) {
+      log.warn(
+          "Context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}",
+          contextBuilder.getRulesVersion(),
+          "employee-search",
+          "execution",
+          systemContext.length(),
+          estimatedTokens,
+          12000L,
+          2800L);
+      return new AgentReplyResponse(
+          "The request context is too large to process safely. Please shorten the prompt or split the request.",
+          selectedDepartment,
+          false);
+    }
+    log.info(
+      "Anthropic request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, routerConfidence={}, selectedTools={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}",
+      contextBuilder.getRulesVersion(),
+      selectedSkill,
+      selectedMode,
+      routerResponse.confidence(),
+      routerResponse.tools(),
+      contextBuilder.getLoadedLocations(),
+      systemContext.length(),
+      estimatedTokens,
+      hashContext(systemContext));
+
     long requestInputTokens = 0L;
     long requestOutputTokens = 0L;
     long requestThinkingTokens = 0L;
 
     List<MessageParam> messages = new ArrayList<>();
-    messages.add(initialUserMessage(prompt, selectedDepartment));
+
+    String trimmedPrompt = memorySummarizer.summarize(prompt);
+    if (trimmedPrompt.length() < prompt.length()) {
+      messages.add(initialUserMessage(trimmedPrompt, selectedDepartment));
+    } else {
+      messages.add(initialUserMessage(prompt, selectedDepartment));
+    }
 
     try {
       for (int iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
@@ -114,46 +169,77 @@ public class AgenticLoopService {
         MessageCreateParams.Builder paramsBuilder = MessageCreateParams.builder()
             .model(model)
             .maxTokens(MAX_TOKENS)
-            .messages(messages);
-        toolRegistry.toApiTools().forEach(paramsBuilder::addTool);
+            .messages(messages)
+            .system(systemContext);
+
+//        MessageCreateParams.System.class.getMethods();
+        // Choose tools based on router response; fallback to all tools when confidence is low
+        if (routerResponse.confidence() >= 0.75 && !routerResponse.tools().isEmpty()) {
+          toolRegistry.toApiTools(routerResponse.tools()).forEach(paramsBuilder::addTool);
+        } else {
+          toolRegistry.toApiTools().forEach(paramsBuilder::addTool);
+        }
 
         Message response = client.messages().create(paramsBuilder.build());
         Usage usage = response.usage();
 
         long inputTokens = (long) usage.inputTokens();
         long outputTokens = (long) usage.outputTokens();
- 
-        Map<String, JsonValue> additionalProps = usage._additionalProperties();
-        JsonObject outputDetails = (JsonObject) additionalProps.get("output_tokens_details");
-        JsonValue opThinking = outputDetails.values().get("thinking_tokens");        
-        long thinkingTokens = opThinking.asNumber().isPresent() ? ((Integer) opThinking.asNumber().get()).longValue() : 0L;
-        
+
+        long thinkingTokens = 0L;
+        try {
+          Map<String, JsonValue> additionalProps = usage._additionalProperties();
+          if (additionalProps != null) {
+            Object od = additionalProps.get("output_tokens_details");
+            if (od instanceof JsonObject) {
+              JsonObject outputDetails = (JsonObject) od;
+              JsonValue opThinking = null;
+              try {
+                opThinking = outputDetails.values().get("thinking_tokens");
+              } catch (Exception ignored) {
+              }
+              if (opThinking != null && opThinking.asNumber().isPresent()) {
+                Number n = (Number) opThinking.asNumber().get();
+                thinkingTokens = n.longValue();
+              }
+            }
+          }
+        } catch (Exception e) {
+          log.debug("Unable to parse thinking tokens", e);
+        }
+
         StopReason stopReason = StopReason.fromApiValue(String.valueOf(response.stopReason().map(Object::toString).orElse("")));
-        log.debug("Iteration {} ipToken: {} opToken: {} thinkingToken: {} stop reason: {} response: {}", iteration + 1, inputTokens, outputTokens, thinkingTokens, stopReason);
+        log.debug("Iteration {} ipToken: {} opToken: {} thinkingToken: {} stop reason: {}", iteration + 1, inputTokens, outputTokens, thinkingTokens, stopReason);
         
         requestInputTokens += inputTokens;
         requestOutputTokens += outputTokens;
         requestThinkingTokens += thinkingTokens;
         
-        if(stopReason != StopReason.UNKNOWN) {
-	        if (stopReason == StopReason.END_TURN || stopReason == StopReason.MAX_TOKENS) {
-	        	workflowInputTokens += requestInputTokens;
-	            workflowOutputTokens += requestOutputTokens;
-	            workflowThinkingTokens += requestThinkingTokens;
-	          log.info("Agentic loop finished after {} iteration(s) with stop reason {} overall tokens used ip: {} op: {} thinking: {}",
-	              iteration + 1, stopReason, requestInputTokens, requestOutputTokens, requestThinkingTokens);
-	          return new AgentReplyResponse(stopReason == StopReason.MAX_TOKENS ? "Max token used for the current prompt, try reducing or splitting the prompt" : extractText(response), selectedDepartment, true);
-	        }
-
-	        else if(stopReason == StopReason.TOOL_USE) {
-	        	messages.add(toAssistantParam(response));
-	            messages.add(toToolResultParam(response));
-	        }
-
-        }
-        else {
-
-            throw new Exception("Stop Reason is unknown");
+        if (stopReason != StopReason.UNKNOWN) {
+          if (stopReason == StopReason.END_TURN || stopReason == StopReason.MAX_TOKENS) {
+            workflowInputTokens += requestInputTokens;
+            workflowOutputTokens += requestOutputTokens;
+            workflowThinkingTokens += requestThinkingTokens;
+            log.info("Agentic loop finished after {} iteration(s) with stop reason {} overall tokens used ip: {} op: {} thinking: {}",
+                iteration + 1, stopReason, requestInputTokens, requestOutputTokens, requestThinkingTokens);
+            return new AgentReplyResponse(stopReason == StopReason.MAX_TOKENS ? "Max token used for the current prompt, try reducing or splitting the prompt" : extractText(response), selectedDepartment, true);
+          } else if (stopReason == StopReason.TOOL_USE) {
+            messages.add(toAssistantParam(response));
+            messages.add(toToolResultParam(response));
+            if (requestInputTokens + requestOutputTokens > 1500L) {
+              String summarized = memorySummarizer.summarize(messages.stream()
+                  .map(MessageParam::content)
+                  .map(Object::toString)
+                  .collect(Collectors.joining("\n")));
+              messages.clear();
+              messages.add(MessageParam.builder()
+                  .role(MessageParam.Role.ASSISTANT)
+                  .content("Conversation summary: " + summarized)
+                  .build());
+            }
+          }
+        } else {
+          throw new Exception("Stop Reason is unknown");
         }
       }
 
@@ -203,6 +289,37 @@ public class AgenticLoopService {
       log.debug("Prompt for streaming agentic loop: {}", prompt);
 
       List<MessageParam> messages = new ArrayList<>();
+      com.northstar.employee.tool.RouterResponse routerResponse = routerService.classify(prompt);
+      String selectedSkill = routerResponse.skills().isEmpty() ? "employee-search" : routerResponse.skills().get(0);
+      String selectedMode = routerResponse.mode();
+      String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode);
+      long estimatedTokens = contextBuilder.estimateTokenCount(systemContext);
+      if (contextBuilder.exceedsSafeLimit(systemContext)) {
+        log.warn(
+            "Streaming context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}",
+            contextBuilder.getRulesVersion(),
+            "employee-search",
+            "execution",
+            systemContext.length(),
+            estimatedTokens,
+            12000L,
+            2800L);
+        sink.next(AgentStreamEvent.error(
+            0,
+            "The request context is too large to process safely. Please shorten the prompt or split the request.",
+            selectedDepartment));
+        sink.complete();
+        return;
+      }
+      log.info(
+          "Streaming request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}",
+          contextBuilder.getRulesVersion(),
+          "employee-search",
+          "execution",
+          contextBuilder.getLoadedLocations(),
+          systemContext.length(),
+          estimatedTokens,
+          hashContext(systemContext));
       messages.add(initialUserMessage(prompt, selectedDepartment));
 
       try {
@@ -212,8 +329,14 @@ public class AgenticLoopService {
           MessageCreateParams.Builder paramsBuilder = MessageCreateParams.builder()
               .model(resolvedModel)
               .maxTokens(MAX_TOKENS)
-              .messages(messages);
-          toolRegistry.toApiTools().forEach(paramsBuilder::addTool);
+              .messages(messages)
+              .system(systemContext);
+
+          if (routerResponse.confidence() >= 0.75 && !routerResponse.tools().isEmpty()) {
+            toolRegistry.toApiTools(routerResponse.tools()).forEach(paramsBuilder::addTool);
+          } else {
+            toolRegistry.toApiTools().forEach(paramsBuilder::addTool);
+          }
 
           Message response = client.messages().create(paramsBuilder.build());
           StopReason stopReason = StopReason.fromApiValue(
@@ -266,6 +389,24 @@ public class AgenticLoopService {
       throw new IllegalArgumentException("Unsupported model: " + requestedModel);
     }
     return requestedModel;
+  }
+
+  private String hashContext(String context) {
+    if (context == null || context.isBlank()) {
+      return "empty";
+    }
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      byte[] hash = digest.digest(context.getBytes(StandardCharsets.UTF_8));
+      StringBuilder builder = new StringBuilder(hash.length * 2);
+      for (byte current : hash) {
+        builder.append(String.format("%02x", current));
+      }
+      return builder.toString();
+    } catch (Exception e) {
+      log.warn("Unable to compute context fingerprint", e);
+      return "unavailable";
+    }
   }
 
   private MessageParam initialUserMessage(String prompt, String selectedDepartment) {

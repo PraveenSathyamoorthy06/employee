@@ -38,6 +38,42 @@ public class ToolRegistry {
     return toolsByName.values().stream().map(this::toApiTool).toList();
   }
 
+  /** Builds the Claude API {@code tools} definitions for a selected subset of tool names. */
+  public List<com.anthropic.models.messages.Tool> toApiTools(List<String> toolNames) {
+    if (toolNames == null || toolNames.isEmpty()) return toApiTools();
+    java.util.Set<String> set = java.util.Set.copyOf(toolNames);
+    return toolsByName.values().stream()
+        .filter(t -> set.contains(t.getName()))
+        .map(this::toApiTool)
+        .toList();
+  }
+
+  /**
+   * Returns token-trimmed metadata suitable for sending to the frontend (name, shortDesc,
+   * and input parameter names/types).
+   */
+  public List<java.util.Map<String,Object>> getToolMetadataForClient() {
+    return toolsByName.values().stream().map(tool -> {
+      java.util.Map<String,Object> m = new java.util.LinkedHashMap<>();
+      m.put("name", tool.getName());
+      m.put("description", tool.getDescription());
+      java.util.Map<String,Object> props = new java.util.LinkedHashMap<>();
+      tool.getInputSchema().forEach((k,v) -> {
+        if (v instanceof java.util.Map) {
+//          Object type = ((java.util.Map<?,?>)v).getOrDefault("type", "string");
+          Map<String, Object> schema = (Map<String, Object>) v;
+          Object type = schema.getOrDefault("type", "string");
+          props.put(k, java.util.Map.of("type", type));
+        } else {
+          props.put(k, java.util.Map.of("type", v == null ? "string" : v.getClass().getSimpleName()));
+        }
+      });
+      m.put("inputSchema", props);
+      m.put("required", tool.getRequiredParameters());
+      return m;
+    }).toList();
+  }
+
   private com.anthropic.models.messages.Tool toApiTool(Tool tool) {
     com.anthropic.models.messages.Tool.InputSchema.Properties.Builder propertiesBuilder =
         com.anthropic.models.messages.Tool.InputSchema.Properties.builder();

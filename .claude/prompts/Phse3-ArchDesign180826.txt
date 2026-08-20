@@ -1,0 +1,25 @@
+Progress: created the 4-step TODO list. Next I'll describe each implementation step with classes, configs, risk, and effort.
+
+Step 1 — Router-based capability selection
+- Classes affected: AgenticLoopService.java, ToolRegistry.java, add `ToolRouter` (new) at agents/src/main/java/com/northstar/employee/tool/ToolRouter.java, touch AnthropicController.java
+- Configs affected: application.yml, skills (mapping rules)
+- Risk: Medium — changing available tools per request can alter agent reasoning and require QA for authorization/coverage gaps.
+- Effort: Medium (2–4 engineer-days) — design router rules, implement selection, add tests.
+
+Step 2 — Context layering and prompt assembler
+- Classes affected: AgenticLoopService.java, GuardrailLoader.java, add `PromptAssembler` (new) at agents/src/main/java/com/northstar/employee/service/PromptAssembler.java
+- Configs affected: guardrails.json, application.yml (context layer settings, token caps)
+- Risk: Medium — modifying prompt structure may require model-prompt tuning and regression testing to keep behavior stable.
+- Effort: Medium–High (3–6 engineer-days) — implement assembler, update usages, validate outputs.
+
+Step 3 — Skill-based runtime activation (map skills → tool groups)
+- Classes affected: ToolRegistry.java, add `SkillRegistry` (new) at agents/src/main/java/com/northstar/employee/tool/SkillRegistry.java, update AnthropicController.java to surface skill metadata
+- Configs affected: skills (authoritative skill metadata), config.js (frontend metadata fetch)
+- Risk: Medium–High — mapping rules must be correct to avoid missing capabilities for common intents; needs alignment between docs and runtime.
+- Effort: Medium (3–5 engineer-days) — build loader, mapping logic, and integration tests.
+
+Step 4 — Enforce token budgets and result summarization
+- Classes affected: AgenticLoopService.java, ToolRegistry.java, add `MemorySummarizer` (new) at agents/src/main/java/com/northstar/employee/service/MemorySummarizer.java
+- Configs affected: application.yml (maxTokens, iteration limits, summarization thresholds), guardrails.json (if some guardrails are toggled per-budget)
+- Risk: Low–Medium — summarization can drop detail needed for correct answers if thresholds are too aggressive; tune thresholds carefully.
+- Effort: Medium (2–4 engineer-days) — implement summarizer, integrate into loop, add tests and monitoring.

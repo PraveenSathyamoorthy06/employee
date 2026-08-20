@@ -67,7 +67,7 @@ public class GetOpenPositionTool implements Tool {
 	    		    departmentId, positions
 	    		    );
 	      return ToolResult.success(String.format(
-	    		  "There are {} open positions in {} department", positions, departmentId
+	    		  "There are %s open positions in %s department", positions, departmentId
 	          ));
 	    } catch (IllegalArgumentException e) {
 	      log.warn("get_open_positionv failed for departmentId='{}': {}", departmentId, e.getMessage());

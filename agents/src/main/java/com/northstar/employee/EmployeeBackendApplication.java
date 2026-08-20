@@ -1,15 +1,18 @@
 package com.northstar.employee;
 
+import com.northstar.employee.config.ClaudeProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.core.env.Environment;
 
 @SpringBootApplication
 @ComponentScan("com.northstar.employee")
+@EnableConfigurationProperties(ClaudeProperties.class)
 public class EmployeeBackendApplication {
 
   private static final Logger log = LoggerFactory.getLogger(EmployeeBackendApplication.class);

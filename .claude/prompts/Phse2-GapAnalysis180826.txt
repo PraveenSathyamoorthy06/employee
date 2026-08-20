@@ -1,0 +1,68 @@
+I’m comparing the implementation evidence in the workspace against the requested architecture dimensions and will produce the gap analysis in the exact four-section format you specified.
+
+Read [](file:///c%3A/Users/PraveenSathyamoorthy/Work/handsOn/employee/agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java#1-1), lines 1 to 260
+
+Read [](file:///c%3A/Users/PraveenSathyamoorthy/Work/handsOn/employee/agents/src/main/java/com/northstar/employee/tool/ToolRegistry.java)
+
+Read [](file:///c%3A/Users/PraveenSathyamoorthy/Work/handsOn/employee/agents/src/main/java/com/northstar/employee/config/GuardrailLoader.java)
+
+Current State
+
+- Context layering:
+  - The service builds a single conversation list with a compact guardrail string inserted as an ASSISTANT message, then appends the user request and tool results as the loop evolves.
+  - There is no explicit layered model such as policy context, task context, tool context, and working memory separated by responsibility.
+  - The loop appends full tool-use results back into the conversation, which increases context volume as iterations continue.
+
+- Router based loading:
+  - Tool discovery is centralized in ToolRegistry via Spring injection of all Tool beans, and all tools are exposed to the model through toApiTools().
+  - The runtime does not route by intent, department, or query classification; every tool is registered and available to every request.
+  - There is no explicit router or capability selector that reduces the active tool set based on the user’s task or privacy scope.
+
+- Skill based loading:
+  - Repo metadata contains .claude skill documents, but runtime behavior is implemented as direct Tool components rather than skill-aware orchestration.
+  - There is no runtime skill registry, no skill selection policy, and no prompt-time skill activation or mapping from task intent to required skill set.
+  - The model is effectively operating from raw tool metadata instead of a curated skill abstraction.
+
+- Token efficient prompting:
+  - Guardrails are compacted into a single string to reduce size, and tool metadata is trimmed before sending to the frontend.
+  - However, the backend still sends the full tool definition set for each Claude request, including schema metadata for unrelated tools.
+  - The agent loop re-inserts prior tool results into the conversation without summarization, which increases token cost and context drift.
+  - The max token budget is a fixed 1024 and the loop is capped at 5 iterations, but there is no explicit budget management or task-specific prompt pruning.
+
+Target State
+
+- Context layering:
+  - Maintain distinct layers: system/policy, user/task context, selected domain context, active tool/router context, and compact working memory.
+  - Use explicit context boundaries so guardrails remain stable while dynamic facts and tool outputs are summarized and trimmed.
+  - Preserve only the minimum evidence needed to answer the current request.
+
+- Router based loading:
+  - Introduce an intent or route layer that selects only relevant tools, departments, or workflows before constructing the model request.
+  - Load route-specific capabilities rather than exposing the full registry to every prompt.
+  - Apply authorization and scope checks at the router level so tool access matches user intent and data boundaries.
+
+- Skill based loading:
+  - Treat skills as first-class runtime capabilities with explicit metadata, selection rules, and activation criteria.
+  - Bind skill selection to the user’s request and available organizational context, rather than exposing all tools equally.
+  - Keep skills and tool definitions aligned so the model receives the right operational surface for each task.
+
+- Token efficient prompting:
+  - Use a shortest-possible prompt assembly strategy: include only selected guardrails, route-specific instructions, relevant tool metadata, and a concise task statement.
+  - Summarize or truncate prior tool results and intermediate reasoning artifacts before re-inserting them into later turns.
+  - Budget prompt length by task type and aggressively prune unused metadata, schema details, and unrelated capabilities.
+
+Gap
+
+- Context layering is partially present but not formally separated; guardrails and user input are merged into a single message list without a layered architecture.
+- Routing is discovery-based, not intent-based; all tools are loaded and exposed globally instead of router-selected by task.
+- Skill loading is represented in repo docs but absent in runtime orchestration; the system has tools, not skills with selection semantics.
+- Token efficiency is only partially optimized: compact guardrails help, but full tool registration and unbounded loop accumulation still create avoidable token waste.
+- The current security posture is weak relative to a capability-first architecture, because every tool is globally available to the model and context expansion is not constrained by role, data scope, or intent.
+
+Priority
+
+- P1: Add explicit context layering and prompt minimization to reduce token waste and improve reliability.
+- P1: Replace global tool exposure with router-based capability selection and scope gating.
+- P1: Implement skill-based loading and activation so the model is guided by relevant operational capabilities instead of raw tool lists.
+- P2: Add prompt-budgeting and summary logic for tool results and intermediate messages before they are replayed.
+- P3: Align repo-level skill docs with runtime behavior so the documented agent contract matches the implemented architecture.

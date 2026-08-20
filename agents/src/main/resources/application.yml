@@ -1,0 +1,42 @@
+spring:
+  application:
+    name: "Employee Backend Service"
+  server:
+    port: 8080
+    servlet:
+      context-path: "/"
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+    database-platform: org.hibernate.dialect.H2Dialect
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  rsocket:
+    server:
+      transport: websocket
+      port: 7000
+      mapping-path: /rsocket
+
+logging:
+  level:
+    root: INFO
+    com.northstar.employee: DEBUG
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %5p [%X{requestId:-no-request-id}] [%t] %-40.40logger{39} : %m%n"
+
+claude:
+  model: claude-opus-5
+  models:
+    - claude-opus-5
+    - claude-sonnet-5
+    - claude-fable-5
+    - claude-haiku-4-5-20251001
+  org-rules-path: "../.claude/guardrails"
+  project-rules-path: "../.claude/CLAUDE.md"
+  rules-version: "employee-ai-v1"

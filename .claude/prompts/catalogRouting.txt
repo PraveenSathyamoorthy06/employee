@@ -1,0 +1,101 @@
+
+Enhancement Request: Centralized Capability Catalog & Controlled Routing Framework
+Background
+
+The .claude/catalog file was originally created when only a limited set of agents existed. Since then, several new agents have been added, but the catalog has not been updated accordingly. As a result, there is no single, authoritative inventory of all available capabilities across the system.
+
+Proposed Enhancement
+1. Expand and Maintain Capability Catalogs
+
+Create and maintain comprehensive catalogs for the following areas:
+
+Agents Catalog (.claude/catalog)
+
+List all available agents.
+Include agent name, purpose, responsibilities, routing boundaries, and expected inputs/outputs.
+Provide concise capability summaries optimized for routing decisions.
+
+Skills Catalog
+
+Create a centralized inventory of all available skills.
+Document skill purpose, usage scenarios, constraints, and ownership.
+
+Modes Catalog
+
+Create a catalog of all available modes.
+Define mode behavior, activation criteria, limitations, and intended use cases.
+2. Create a Unified Capability Registry
+
+Introduce a consolidated capability registry that aggregates information from:
+
+Agents
+Skills
+Modes
+
+This registry should serve as the single source of truth for capability discovery and routing decisions.
+
+The objective is to provide a bounded and grounded view of available capabilities instead of forcing routing components to reason across the entire repository structure.
+
+3. Shift Routing Control to a Custom Router Agent
+
+Rather than relying on broad or implicit routing mechanisms, introduce a dedicated Custom Router Agent responsible for all initial classification and routing decisions.
+
+The router should:
+
+Perform first-level intent classification.
+Use only the approved capability catalogs and registry as its decision context.
+Route requests based on explicitly defined rules and boundaries.
+Avoid uncontrolled capability discovery outside the cataloged scope.
+Provide deterministic and explainable routing decisions.
+4. Define Explicit Routing Governance
+
+The Custom Router Agent should have:
+
+Clearly defined routing criteria.
+Capability-based routing boundaries.
+Priority and fallback rules.
+Escalation paths for ambiguous requests.
+Constraints on which agents, skills, or modes can be invoked.
+
+This ensures complete control over:
+
+Who performs routing.
+What criteria are used for routing.
+Which capabilities are eligible for selection.
+The scope and limitations of each routing decision.
+Expected Outcome
+
+A centralized and continuously maintained capability discovery framework that:
+
+Provides a complete inventory of available agents, skills, and modes.
+Reduces routing ambiguity.
+Improves classification accuracy.
+Prevents unnecessary repository-wide scanning.
+Enables deterministic, governed, and auditable routing decisions through a dedicated Custom Router Agent.
+Establishes a scalable foundation for future agent, skill, and mode additions.
+Short Version
+
+Enhancement Goal: Introduce a centralized capability catalog and a dedicated Custom Router Agent.
+
+The current .claude/catalog only reflects a subset of available agents and is no longer sufficient for routing decisions. Create and maintain catalogs for Agents, Skills, and Modes, then consolidate them into a Unified Capability Registry that acts as the single source of truth.
+
+Implement a Custom Router Agent as the sole entry point for initial request classification. The router should use only the capability registry to determine routing, ensuring deterministic, explainable, and governed decisions within predefined boundaries rather than performing broad repository-wide capability discovery.
+
+This framework should provide complete control over routing logic, capability eligibility, classification boundaries, fallback behavior, and future scalability.
+
+
+Request
+   ↓
+Custom Router
+   ↓
+Capability Registry
+   ↓
+Decision Engine
+   ├── Agent
+   ├── Skill
+   ├── Mode
+   └── Fallback
+
+have analyse and provide a list for implementation of this feature
+
+do not implement the changes, goive a strcuctured plan that suits the workflow, and there should not be a loops thats hanging around , with a proper connectivity to achieve the goal
