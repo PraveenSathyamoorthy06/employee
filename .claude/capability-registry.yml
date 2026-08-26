@@ -1,0 +1,307 @@
+version: 1.0
+
+routing_principles:
+
+  - Select agents based on user intent, not keywords alone
+  - Prefer the most specialized agent
+  - Allow multi-agent routing when expertise domains overlap
+  - Never route implementation requests to read-only agents
+  - Use review agent only when the user explicitly requests review/validation
+  - Use synthesiser-agent only after evidence has been collected
+  - If confidence < 80%, return candidate agents
+
+agent_capabilities:
+
+  architecture:
+
+    purpose: Architecture discovery and repository analysis
+
+    handles:
+      - architecture review
+      - architecture inventory
+      - repository discovery
+      - migration planning
+      - system design analysis
+      - module analysis
+      - dependency mapping
+      - enterprise readiness review
+
+    concepts:
+      - architecture
+      - modules
+      - packages
+      - dependencies
+      - entry points
+      - governance
+      - runtime flow
+
+    outputs:
+      - architecture map
+      - runtime flow
+      - config loading flow
+      - governance assessment
+      - migration plan
+
+    priority: high
+
+  runtime:
+
+    purpose: Runtime execution flow tracing
+
+    handles:
+      - execution flow
+      - runtime behavior
+      - controller tracing
+      - service tracing
+      - request lifecycle
+      - invocation analysis
+
+    concepts:
+      - controllers
+      - services
+      - entry points
+      - call chains
+      - tool invocations
+      - model invocations
+
+    outputs:
+      - request flow
+      - call graph
+      - invocation trace
+
+    priority: high
+
+  routing:
+
+    purpose: Router and dispatch analysis
+
+    handles:
+      - routing logic
+      - dispatch analysis
+      - tool routing
+      - agent routing
+      - router behavior
+      - decision engine analysis
+
+    concepts:
+      - routers
+      - dispatchers
+      - routing rules
+      - decision points
+
+    outputs:
+      - routing map
+      - dispatch flow
+      - routing assessment
+
+    priority: medium
+
+  config:
+
+    purpose: Configuration discovery and precedence analysis
+
+    handles:
+      - configuration review
+      - environment troubleshooting
+      - settings resolution
+      - config precedence review
+      - loader analysis
+
+    concepts:
+      - application.yml
+      - env vars
+      - loaders
+      - overrides
+      - precedence
+
+    outputs:
+      - config inventory
+      - precedence map
+      - override analysis
+
+    priority: medium
+
+  governance:
+
+    purpose: Governance and control assessment
+
+    handles:
+      - governance review
+      - compliance review
+      - guardrail audit
+      - enforcement assessment
+      - policy analysis
+
+    concepts:
+      - controls
+      - policies
+      - guardrails
+      - governance artifacts
+      - enforcement
+
+    outputs:
+      - governance map
+      - control gaps
+      - remediation plan
+
+    priority: high
+
+  security-agent:
+
+    purpose: Security and authorization assessment
+
+    handles:
+      - security review
+      - auth review
+      - authorization review
+      - privacy review
+      - sensitive data analysis
+
+    concepts:
+      - authentication
+      - authorization
+      - permissions
+      - privacy
+      - exports
+      - sensitive flows
+
+    outputs:
+      - security findings
+      - auth flow
+      - risk assessment
+
+    priority: high
+
+  claude:
+
+    purpose: Claude and Anthropic integration analysis
+
+    handles:
+      - anthropic integration
+      - claude runtime
+      - model configuration
+      - guardrail verification
+      - invocation analysis
+
+    concepts:
+      - anthropic
+      - claude
+      - model clients
+      - guardrails
+
+    outputs:
+      - integration map
+      - invocation inventory
+
+    priority: medium
+
+  prompt:
+
+    purpose: Prompt assembly and template analysis
+
+    handles:
+      - prompt audit
+      - prompt construction
+      - template analysis
+      - prompt debugging
+
+    concepts:
+      - prompts
+      - templates
+      - variables
+      - builders
+
+    outputs:
+      - prompt flow
+      - assembly diagram
+      - variable inventory
+
+    priority: medium
+
+  tool-agent:
+
+    purpose: Tool registry and permission analysis
+
+    handles:
+      - tool discovery
+      - tool governance
+      - tool registry review
+      - permission analysis
+
+    concepts:
+      - tools
+      - registries
+      - permissions
+      - operations
+
+    outputs:
+      - tool inventory
+      - registry map
+      - permission matrix
+
+    priority: medium
+
+  skill-agent:
+
+    purpose: Skill inventory and validation
+
+    handles:
+      - skill analysis
+      - skill review
+      - skill mapping
+      - skill validation
+
+    concepts:
+      - skills
+      - responsibilities
+      - mappings
+
+    outputs:
+      - skill inventory
+      - skill validation report
+
+    priority: medium
+
+  review:
+
+    purpose: Evidence-based review orchestration
+
+    handles:
+      - code review
+      - architecture review
+      - pr review
+      - validation review
+
+    concepts:
+      - findings
+      - evidence
+      - compliance
+      - validation
+
+    outputs:
+      - findings report
+      - review summary
+
+    priority: high
+
+  synthesiser-agent:
+
+    purpose: Evidence synthesis and executive reporting
+
+    handles:
+      - summarization
+      - migration notes
+      - executive summaries
+      - findings consolidation
+
+    concepts:
+      - synthesis
+      - summaries
+      - recommendations
+
+    outputs:
+      - executive summary
+      - migration summary
+      - consolidated report
+
+    priority: medium

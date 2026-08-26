@@ -40,6 +40,20 @@ The objective is to provide a bounded and grounded view of available capabilitie
 
 Rather than relying on broad or implicit routing mechanisms, introduce a dedicated Custom Router Agent responsible for all initial classification and routing decisions.
 
+consider below things are covered while implementing
+1. Single Point of Routing Governance
+2. Catalog-Driven System
+3. Explainable Routing
+
+Benefits:
+
+Consistent routing
+Easier debugging
+Easier auditing
+Easier testing
+Easier governance enforcement
+
+
 The router should:
 
 Perform first-level intent classification.
@@ -47,6 +61,121 @@ Use only the approved capability catalogs and registry as its decision context.
 Route requests based on explicitly defined rules and boundaries.
 Avoid uncontrolled capability discovery outside the cataloged scope.
 Provide deterministic and explainable routing decisions.
+
+Keep router responsibilities limited to:
+1. Intent classification
+2. Capability matching
+3. Agent selection
+4. Multi-agent planning
+5. Confidence scoring
+
+Not:
+Code analysis
+Architecture review
+Security analysis
+Review logic
+
+Edge Case #1: Ambiguous Requests
+	Return ranked candidates.
+	Never force certainty.
+
+Edge Case #2: Multi-Domain Queries
+	Many routers fail because they assume: 1 query = 1 agent , not true
+	
+Edge Case #3: Catalog Drift
+	Recommendation: Generate registry automatically.
+		agents catalog
+		skills catalog
+		modes catalog
+			   ↓
+		registry generator
+			   ↓
+		capability registry
+	``
+	Never maintain both manually.
+	
+Edge Case #4: Skill vs Agent Ownership
+	But avoid routing to skills.
+
+	Route only to agents.
+	Hierarchy should be:
+		Request
+		  ↓
+		Agent
+		  ↓
+		Skill
+		  ↓
+		Mode
+	
+Edge Case #5: Capability Explosion
+	When agents count increase to 40 or 70, introduce:
+
+	tier 1 domains:
+
+	Architecture
+	Operations
+	Security
+	Platform
+	People
+
+	Router Flow:
+
+		User Query
+		↓
+		Domain Selection
+		↓
+		Agent Selection
+		↓
+		Skill Selection
+	Hierarchical routing scales much better.
+	
+Edge Case #6: Low Confidence Routing
+	Don't force routing.
+	Introduce,:
+	routing_thresholds:
+
+	  high_confidence: 85
+	  medium_confidence: 65
+	  low_confidence: below_65
+
+
+	>85
+	  Direct route
+
+	65-85
+	  Route + alternatives
+
+	<65
+	  Escalate to review agent
+	  or ask another classifier pass
+	``
+	This improves reliability dramatically.
+
+Final note:
+routing_decision:
+
+  intent:
+    architecture review
+
+  required_capabilities:
+    - runtime-analysis
+    - governance-analysis
+
+  execution_mode:
+    review-mode
+
+Result:
+{
+  "agent": "review",
+  "skills": [
+    "architecture-review",
+    "runtime"
+  ],
+  "mode": "review-mode"
+}
+Let catalogs define capabilities, let the registry define routing metadata, let the router select agents/skills/modes, and let the selected agents perform the actual reasoning. 
+That's a very solid enterprise AI-native design and, for a 10-20 agent ecosystem, likely more reliable than relying on broad LLM-driven implicit routing.
+
 4. Define Explicit Routing Governance
 
 The Custom Router Agent should have:
