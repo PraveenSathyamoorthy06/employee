@@ -24,7 +24,7 @@ agents:
       - Enterprise readiness assessment
 
     dependencies:
-      - architecture-discovery
+      - architecture-discover
 
     allowed_tools:
       - read
@@ -179,7 +179,7 @@ agents:
         - controller tracing
         - runtime behavior
 
-  - name: security-agent
+  - name: security
 
     owner: platform-security
 
@@ -195,7 +195,7 @@ agents:
         - authorization review
         - data flow security
 
-  - name: skill-agent
+  - name: skill
 
     purpose:
       Skill inventory and validation.
@@ -206,7 +206,7 @@ agents:
         - skill analysis
         - skill mapping
 
-  - name: synthesiser-agent
+  - name: synthesiser
 
     purpose:
       Evidence synthesis and summarization.
@@ -218,7 +218,7 @@ agents:
         - migration notes
         - executive summaries
 
-  - name: tool-agent
+  - name: tool
 
     purpose:
       Tool registry and permission analysis.

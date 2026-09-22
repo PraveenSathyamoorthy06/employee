@@ -105,3 +105,8 @@ mode_defaults:
 ## Linting
 - Path-specific lint rules are in .claude/lint-rules.eslintrc.json.
 - They apply to frontend JS under bot/src/**/*.js and bot/src/**/*.jsx.
+
+## Registry activation status
+- `ModeRegistry`, `SkillRegistry`, and `ResearchContext` in the Java backend are quarantined
+  (deprecated, not deleted, not wired) as of Phase 0. See docs/adr/0001-mode-skill-registry-activation.md
+  for rationale and the conditions under which they should be revisited.

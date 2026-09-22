@@ -7,7 +7,7 @@ routing_principles:
   - Allow multi-agent routing when expertise domains overlap
   - Never route implementation requests to read-only agents
   - Use review agent only when the user explicitly requests review/validation
-  - Use synthesiser-agent only after evidence has been collected
+  - Use synthesiser only after evidence has been collected
   - If confidence < 80%, return candidate agents
 
 agent_capabilities:
@@ -146,7 +146,7 @@ agent_capabilities:
 
     priority: high
 
-  security-agent:
+  security:
 
     purpose: Security and authorization assessment
 
@@ -218,7 +218,7 @@ agent_capabilities:
 
     priority: medium
 
-  tool-agent:
+  tool:
 
     purpose: Tool registry and permission analysis
 
@@ -241,7 +241,7 @@ agent_capabilities:
 
     priority: medium
 
-  skill-agent:
+  skill:
 
     purpose: Skill inventory and validation
 
@@ -284,7 +284,7 @@ agent_capabilities:
 
     priority: high
 
-  synthesiser-agent:
+  synthesiser:
 
     purpose: Evidence synthesis and executive reporting
 

@@ -7,6 +7,7 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.northstar.employee.config.ClaudeProperties;
 import com.northstar.employee.tool.ToolRouter;
 import com.northstar.employee.tool.RouterResponse;
 import org.slf4j.Logger;
@@ -25,10 +26,18 @@ public class RouterService {
   private final ObjectMapper mapper = new ObjectMapper();
   private final String model;
 
-  public RouterService(ToolRouter fallback) {
+  public RouterService(ToolRouter fallback, ClaudeProperties claudeProperties) {
     this.fallback = fallback;
     this.client = AnthropicOkHttpClient.fromEnv();
-    this.model = System.getenv().getOrDefault("CLAUDE_MODEL", "claude-opus-5");
+    this.model = claudeProperties.routerModel();
+
+    String envModel = System.getenv("CLAUDE_MODEL");
+    if (envModel != null && !envModel.isBlank()) {
+      log.warn(
+          "CLAUDE_MODEL env var is deprecated as of Phase 0 and will stop being read in a "
+              + "future release; it is still honored today via ClaudeProperties.routerModel(). "
+              + "Set claude.router-model in application.yml instead.");
+    }
   }
 
   /**

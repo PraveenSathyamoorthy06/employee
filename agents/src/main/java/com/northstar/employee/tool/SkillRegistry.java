@@ -16,6 +16,14 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * Quarantined (Phase 0, Work Item 4): not a Spring bean, no call sites anywhere in this
+ * codebase. Parses {@code .claude/skills/*.md} frontmatter, which no longer matches the
+ * current {@code .claude/skills/<name>/SKILL.md} directory layout — this class would need
+ * updating before any future activation, not just wiring. Kept as reference rather than
+ * deleted; see docs/adr/0001-mode-skill-registry-activation.md.
+ */
+@Deprecated
 public class SkillRegistry {
   private static final Map<String, List<String>> TOOL_TO_SKILLS = new LinkedHashMap<>();
 

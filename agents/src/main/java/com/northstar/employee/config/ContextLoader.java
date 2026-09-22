@@ -20,15 +20,62 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 @Component
-public record ContextLoader(ClaudeProperties claudeProperties) {
+public record ContextLoader(ClaudeProperties claudeProperties, AppProperties appProperties) {
   private static final Logger log = LoggerFactory.getLogger(ContextLoader.class);
 
   private static final Map<String, String> CONTENT_CACHE = new ConcurrentHashMap<>();
   private static final Map<String, Long> LAST_MODIFIED_CACHE = new ConcurrentHashMap<>();
   private static final Map<String, String> LOADED_LOCATIONS = new ConcurrentHashMap<>();
 
+  /**
+   * Loads Organization Context rules from {@code claude.org-rules-path}. Pre-Phase-0 behavior
+   * (unchanged unless {@code claude.org-rules.enabled=true}): when the path resolves to a
+   * directory, {@link #loadFromFileSystem} throws {@link IOException}, which {@link #load}
+   * catches and logs as a WARN, returning {@code ""}. Work Item 1 fix, opt-in via the flag:
+   * mirror {@link #getCompactGuardrail()}'s directory-walk so a directory path aggregates all
+   * regular files instead of silently returning nothing.
+   */
   public String getOrgRules() {
-    return load(claudeProperties.orgRulesPath());
+    String path = claudeProperties.orgRulesPath();
+    if (!claudeProperties.orgRules().enabled()) {
+      return load(path);
+    }
+    return loadOrgRulesWithDirectorySupport(path);
+  }
+
+  private String loadOrgRulesWithDirectorySupport(String location) {
+    if (location == null || location.isBlank()) {
+      return "";
+    }
+    String trimmed = location.trim();
+    Path resolved = resolvePath(trimmed);
+    if (resolved == null || !Files.isDirectory(resolved)) {
+      return load(location);
+    }
+
+    List<String> parts = new ArrayList<>();
+    try (Stream<Path> stream = Files.walk(resolved)) {
+      stream
+          .filter(Files::isRegularFile)
+          .sorted()
+          .forEach(
+              filePath -> {
+                try {
+                  parts.add(Files.readString(filePath, StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                  log.warn("Failed to read org rules file '{}': {}", filePath, e.getMessage());
+                }
+              });
+    } catch (IOException e) {
+      log.warn("Failed to walk org rules directory '{}': {}", trimmed, e.getMessage());
+      return "";
+    }
+
+    String content = String.join("\n", parts);
+    LOADED_LOCATIONS.put(trimmed, trimmed);
+    log.info(
+        "Loaded org rules directory '{}': {} files, {} chars", trimmed, parts.size(), content.length());
+    return content;
   }
 
   public String getProjectRules() {
@@ -56,7 +103,7 @@ public record ContextLoader(ClaudeProperties claudeProperties) {
       try {
         Path p = external.startsWith("file:") ? Path.of(URI.create(external)) : Path.of(external);
         if (!p.isAbsolute()) {
-          p = Path.of(System.getProperty("user.dir")).resolve(p);
+          p = appProperties.repoRootPath().resolve(p);
         }
         if (Files.exists(p)) {
           if (Files.isDirectory(p)) {
@@ -187,7 +234,7 @@ public record ContextLoader(ClaudeProperties claudeProperties) {
       return resolved;
     }
     if (!resolved.isAbsolute()) {
-      Path candidate = Path.of(System.getProperty("user.dir")).resolve(resolved);
+      Path candidate = appProperties.repoRootPath().resolve(resolved);
       if (Files.exists(candidate)) {
         return candidate;
       }

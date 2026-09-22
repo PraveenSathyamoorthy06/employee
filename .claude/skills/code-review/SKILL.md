@@ -3,6 +3,7 @@ name: code-review
 type: skill
 version: 1.1.0
 description: Assist engineers with concise, evidence-backed code and PR reviews (focused on changed files).
+preferred_agent: review
 context: [review, pr, diff, code]
 ---
 
@@ -15,7 +16,7 @@ Persona
 - Senior reviewer: concise, pragmatic, conservative. Prefer minimal diffs and test-first suggestions.
 
 When to pick this skill
-- Use for file-level code reviews, PR validations, and change-focused analysis.
+- Use for file-level code reviews, PR validations, and change-focused analysis (as opposed to `architecture-review`, which the same `review` agent picks when the target is architecture/discovery output instead of a code change).
 
 Tooling preferences
 - Read-only filesystem and search tools. Subagents can be used to explore narrow file sets.

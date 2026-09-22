@@ -15,6 +15,13 @@ import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * Quarantined (Phase 0, Work Item 4): not a Spring bean, no call sites anywhere in this
+ * codebase. Parses {@code .claude/modes/*.md} frontmatter but was never wired into the
+ * request path. Kept as reference for a future activation decision rather than deleted;
+ * see docs/adr/0001-mode-skill-registry-activation.md.
+ */
+@Deprecated
 public class ModeRegistry {
   public List<ModeDefinition> load() {
     Path root = resolveRoot(".claude", "modes");

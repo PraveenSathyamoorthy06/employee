@@ -21,11 +21,15 @@ class ContextBuilderTest {
         new ClaudeProperties(
             "claude-opus-5",
             List.of("claude-opus-5"),
+            "claude-opus-5",
             orgFile.toString(),
             projectFile.toString(),
-            "employee-ai-v1");
+            "employee-ai-v1",
+            null,
+            null);
 
-    ContextBuilder builder = new ContextBuilder(new ContextLoader(properties), properties);
+    ContextBuilder builder =
+        new ContextBuilder(new ContextLoader(properties, new AppProperties(null)), properties);
 
     String context = builder.buildContext("Who is the head of Engineering?", "employee-search", "execution");
 
@@ -41,7 +45,7 @@ class ContextBuilderTest {
   @Test
   void defaultRulesVersionIsAppliedWhenMissing() {
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null);
+        new ClaudeProperties(null, null, null, null, null, null, null, null);
 
     assertEquals("employee-ai-v1", properties.rulesVersion());
   }

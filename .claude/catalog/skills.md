@@ -87,19 +87,25 @@ skills:
     purpose:
       Prompt discovery.
 
-  - name: reporting
-
-    category: business
-
-    purpose:
-      Reporting and summary generation.
-
-  - name: review
+  - name: code-review
 
     category: quality
 
+    used_by:
+      - review
+
     purpose:
-      Code and PR reviews.
+      Focused code and PR reviews on changed files.
+
+  - name: governance
+
+    category: compliance
+
+    used_by:
+      - governance
+
+    purpose:
+      Governance artifact audit, guardrail loading, and enforcement coverage.
 
   - name: routing
 
@@ -128,6 +134,16 @@ skills:
 
     purpose:
       Skill validation.
+
+  - name: synthesiser
+
+    category: platform
+
+    used_by:
+      - synthesiser
+
+    purpose:
+      Merge and de-duplicate coordinator-level findings into a single report.
 
   - name: tool
 

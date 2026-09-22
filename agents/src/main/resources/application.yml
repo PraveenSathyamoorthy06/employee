@@ -37,6 +37,27 @@ claude:
     - claude-sonnet-5
     - claude-fable-5
     - claude-haiku-4-5-20251001
+  # router-model: claude-opus-5  # optional override; unset preserves the legacy CLAUDE_MODEL
+  # env var (or "claude-opus-5" if that's also unset) for backward compatibility.
   org-rules-path: "../.claude/guardrails"
   project-rules-path: "../.claude/CLAUDE.md"
   rules-version: "employee-ai-v1"
+  org-rules:
+    # Kill switch for the Work Item 1 directory-loading fix. app.repo-root (Work Item 5) has
+    # now landed, resolving the sanity review's Must-Fix #1 sequencing hazard; this still
+    # defaults to false as a deliberate staged rollout, not a blocked dependency.
+    enabled: false
+  validation:
+    # Kill switch for Phase 0 Work Item 5 startup validation.
+    enabled: true
+    # warn-only (default) logs problems without failing startup; strict fails the app context.
+    # local/test Spring profiles are pinned to warn-only regardless of this value.
+    # Do not flip to strict fleet-wide without a canary/rolling verification pass first
+    # (sanity review Must-Fix #2).
+    mode: warn-only
+
+app:
+  # Explicit path base for resolving relative claude.*-path values, replacing the previous
+  # System.getProperty("user.dir") fallback in ContextLoader. Unset preserves current behavior
+  # (falls back to the JVM working directory) so existing deployments are unaffected.
+  # repo-root: "/opt/northstar/employee"
