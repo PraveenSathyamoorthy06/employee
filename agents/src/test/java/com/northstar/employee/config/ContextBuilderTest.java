@@ -26,6 +26,7 @@ class ContextBuilderTest {
             projectFile.toString(),
             "employee-ai-v1",
             null,
+            null,
             null);
 
     ContextBuilder builder =
@@ -43,9 +44,50 @@ class ContextBuilderTest {
   }
 
   @Test
+  void buildContextThreadsCorrelationIdIntoPersistedAuditFile() throws Exception {
+    Path tempDir = Files.createTempDirectory("context-builder-corr");
+    Path orgFile = Files.writeString(tempDir.resolve("org.md"), "shared-rule\n");
+    Path projectFile = Files.writeString(tempDir.resolve("project.md"), "project-rule\n");
+
+    ClaudeProperties properties =
+        new ClaudeProperties(
+            "claude-opus-5",
+            List.of("claude-opus-5"),
+            "claude-opus-5",
+            orgFile.toString(),
+            projectFile.toString(),
+            "employee-ai-v1",
+            null,
+            null,
+            null);
+
+    ContextBuilder builder =
+        new ContextBuilder(new ContextLoader(properties, new AppProperties(null)), properties);
+
+    String correlationId = "test-correlation-" + java.util.UUID.randomUUID();
+    builder.buildContext("Who is the head of Engineering?", "employee-search", "execution", correlationId);
+
+    Path logsDir = Path.of("logs");
+    boolean found;
+    try (var files = Files.list(logsDir)) {
+      found = files
+          .filter(p -> p.getFileName().toString().startsWith("final-context-"))
+          .anyMatch(p -> {
+            try {
+              return Files.readString(p).contains("request-id: " + correlationId);
+            } catch (Exception e) {
+              return false;
+            }
+          });
+    }
+
+    assertTrue(found, "Expected persisted context audit file to contain the caller-supplied correlation ID");
+  }
+
+  @Test
   void defaultRulesVersionIsAppliedWhenMissing() {
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null, null, null, null);
+        new ClaudeProperties(null, null, null, null, null, null, null, null, null);
 
     assertEquals("employee-ai-v1", properties.rulesVersion());
   }

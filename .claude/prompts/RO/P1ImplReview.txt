@@ -1,0 +1,71 @@
+I've kicked off four parallel specialist checks against the actual current code (not just the plan docs), verifying:
+
+1. **F1/F4** — the singular-`skill`→plural-`skills` adapter and the RouterService rename-vs-shim sequencing
+2. **F2/F3** — correlation-ID threading into `ContextBuilder`'s audit files, and whether `AgentStreamController` was covered by the router migration
+3. **Registry wiring** — whether `ModeRegistry`/`SkillRegistry`/`ConfidencePolicy` are actually wired live now, or still cosmetically-changed dead code, plus the model-selection unification
+4. **Test coverage** — whether the new adapter, confidence-clamping, and `contexts[]` size-cap fixes (F1, F5, F6) actually have tests, and whether there's leftover TODO/dead code
+
+These are running in the background — I'll consolidate their evidence into the Must Fix / Should Fix / Future Enhancement report once they land.
+
+F2/F3 results are in — F3 (AgentStreamController coverage) confirmed resolved, but F2 (correlation-ID threading) is not resolved. Waiting on the other three checks before consolidating.
+
+F1/F4 results are in too — F1 partially resolved (adapter works but relies on an incidental upstream invariant rather than the specified explicit null-check, and no test covers the null case), F4 mechanically a clean rename but with no documented Gate A/B decision artifact. Two more checks (registry wiring, test coverage) still running.
+
+Registry-wiring check landed — key finding: `ConfidencePolicy` is wired but preserves the fail-open behavior verbatim (not a policy change), `ModeRegistry`/`SkillRegistry` remain intentionally quarantined dead code per the ADR, and `StartupValidator` only checks two file paths, not agent/skill/mode definitions. One more check (test coverage) still running before I consolidate the final report.
+
+## Independent Architecture Review — Phase 1 Implementation vs. Approved Plan
+
+Verified against actual current code (git diff HEAD, 4 parallel specialist passes), not against the plan's own claims. All four Must-Fix gates from the sanity review (F1–F4) were checked for real resolution.
+
+### Must Fix
+
+**1. F2 (correlation-ID audit linkage) — NOT RESOLVED.**
+`ContextBuilder.persistContext` still mints its own independent `UUID.randomUUID()` ([ContextBuilder.java:136](agents/src/main/java/com/northstar/employee/config/ContextBuilder.java:136)) with no routing-decision audit writer anywhere in the codebase to correlate against. `AgenticLoopService` only SLF4J-logs a request line ([AgenticLoopService.java:143-153](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java:143)) with no ID field. Work Item 9's stated success criterion is unmet, not just under-implemented — nothing to correlate exists on either side.
+
+**2. Confidence has no upper-bound clamp — new correctness bug.**
+`RouterResponse` clamps `confidence < 0 → 0.0` but never clamps `> 1.0` ([RouterResponse.java:47](agents/src/main/java/com/northstar/employee/tool/RouterResponse.java:47)), while `confidenceBreakdown` map values *do* get the 0.0–1.0 clamp (F6, correctly done). An LLM emitting `confidence: 1.7` passes straight into `ConfidencePolicy.shouldNarrowTools`, which compares against the 0.75 threshold — silently treated as "high confidence" and skipping tool narrowing. No test exercises this at all.
+
+**3. F1 adapter has no test for the null-skill case, and the null-guard itself is missing from the adapter.**
+`IntentRouterService.fromFallback` does `List.of(decision.skill())` unconditionally ([IntentRouterService.java:159](agents/src/main/java/com/northstar/employee/service/IntentRouterService.java:159)) — `List.of(null)` throws NPE. It only survives today because `RoutingDecision`'s constructor happens to coerce null/blank to `"unknown"` upstream ([RoutingDecision.java:8-14](agents/src/main/java/com/northstar/employee/model/RoutingDecision.java:8)) — an incidental invariant, not the explicit `skill == null ? [] : [skill]` contract F1 required. Gate D ("unit-tested before Work Item 3 considered complete") is unmet: no test in `RoutingValidatorTest` or `IntentRouterServiceTest` sends a null skill.
+
+**4. Primary (LLM-success) routing path has zero automated test coverage.**
+`IntentRouterServiceTest` tests only the fallback/keyword path, with an explicit Javadoc admission that the live-LLM path is untested. Gate E requires "full regression suite green" — but the actual happy path (the one hit on every successful request) has no regression test at all.
+
+### Should Fix
+
+**5. Rename executed cleanly (F4 mechanically fine) but with no documented gate decision.**
+`RouterService.java` was deleted outright, replaced by `IntentRouterService`, zero residual references — a valid outcome. But nothing in code, commits, or docs shows the Work Item 0 → Gate B "rename vs. shim" decision was actually exercised rather than just done ad hoc. Low risk now, but sets a bad precedent for Phase 2/3 gates that are more consequential.
+
+**6. `contexts[]` size cap implemented, but per-item length cap (F5) is not.**
+`MAX_CONTEXTS = 20` truncation exists ([RouterResponse.java:39-54](agents/src/main/java/com/northstar/employee/tool/RouterResponse.java:39)), but the recommended 500-char-per-item bound was never added — an adversarial single oversized context string still bloats logs/audit files unbounded.
+
+**7. Two parallel routing-output representations now coexist.**
+`ToolRouter`/`RoutingDecision` (old, singular-skill) are still fully alive and wrapped rather than retired, alongside `RawRoutingOutput`/`RouterResponse` (new, plural-skills). This is the intended Phase 1 shape per the plan, but it's technical debt to track explicitly for Phase 2 retirement rather than let calcify.
+
+**8. `StartupValidator` validates only 2 file paths, not agent/skill/mode definitions, and defaults to warn-only.**
+Appropriate given `ModeRegistry`/`SkillRegistry` remain unwired, but this is a real gap the moment Phase 2 activates those registries — "fail loudly on missing definitions" doesn't exist yet in any form, not even a stub.
+
+**9. `ClaudePropertiesTest` is happy-path only.**
+No test for an invalid/unknown model name or a missing required property — the property-binding layer that now unifies model selection (a stated Phase 0 prerequisite, otherwise correctly done) has no negative-path verification.
+
+### Future Enhancement
+
+**10. `ModeRegistry`/`SkillRegistry` correctly remain quarantined per ADR-0001** (cosmetic `@Deprecated` + Javadoc only, no wiring) — intentional, not a gap. New `ModeDefinitionSource`/`SkillDefinitionSource` are genuinely independent reimplementations with zero references to the quarantined classes, satisfying Gate C. Flag for Phase 2: decide whether to formally retire the quarantined classes once the new sources prove out, rather than carrying three registry-shaped things indefinitely.
+
+**11. `ConfidencePolicy` is a clean extraction, not a behavior change** — fail-open "attach all tools" at low confidence is preserved verbatim ([AgenticLoopService.java:180,338](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java:180)). Correctly deferred per F11; real escalation/refusal policy is Phase 2/3 scope.
+
+**12. Pre-existing `TODO Auto-generated method stub` markers in `GetOpenPositionTool.java:27,33,42,53`** — unrelated to this migration, unaffected by it, safe to defer.
+
+---
+
+### Phase 2 Blockers
+- **#1 (F2 audit correlation)** must close before Phase 2's multi-agent execution traces become debuggable — right now there is no cross-referenceable request identity at all between routing and context layers.
+- **#10** — Phase 2's `AgentRegistry`/repaired `SkillRegistry` wiring will need an explicit decision on whether the new `*DefinitionSource` classes *are* the registry layer going forward, or whether they merge with the quarantined classes — don't let three parallel definition-loading mechanisms exist simultaneously.
+- **#7** — the dual routing-output representation should be collapsed before Phase 2 adds `primaryAgent`/`secondaryAgents`/`contexts` consumption logic on top of it; building new orchestration on two shapes compounds the adapter risk already flagged in #3.
+
+### Phase 3 Blockers
+- **#11** — fail-open confidence policy must be replaced with a real escalation/refusal policy before Phase 3's deterministic multi-agent dispatch goes live; today "low confidence" and "everything is exposed" are synonymous, which is untenable once secondary agents can act on that same signal.
+- No `ExecutionPlan`/aggregation code exists yet (Work Item 10 is still a design note only) — correctly out of scope for this pass, but noted as the largest remaining piece of real work before "code-driven orchestration" is true end to end.
+
+### Bottom line
+Phase 1 implementation is **not yet complete against its own gates** — F3 is genuinely resolved (both `AgenticLoopService` and `AgentStreamController` converge on the same `IntentRouterService.classify` call site) and F6/most of F5 are done, but **F2 is unresolved outright**, **F1's adapter deviates from its specified contract**, and a **new unclamped-confidence bug** plus **untested happy-path routing** were introduced during implementation. Recommend closing items 1–4 (Must Fix) before treating Phase 1 as done, then reassessing before Phase 2 registry wiring begins.

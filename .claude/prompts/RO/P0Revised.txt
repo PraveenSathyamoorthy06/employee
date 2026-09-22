@@ -1,0 +1,294 @@
+# Phase 0 — Final Execution Plan (Hardened, Board-Approved)
+
+Supersedes the initial Phase 0 backlog. Incorporates all Enterprise Architecture Review Board findings. This is the version an engineer executes without further architectural clarification — any open question below is resolved with a stated default, not left as "needs a decision."
+
+---
+
+## Work Item 1 — Fix `getOrgRules()` empty-context bug (staged, flag-gated)
+
+**Objective:** Make `getOrgRules()` correctly load content when `claude.org-rules-path` points at a directory, and ship the fix without an uncontrolled behavior change to 100% of production traffic on day one.
+
+**Rationale:** Discovery confirmed this layer silently returns `""` today (directory read via `Files.readString()` throws, swallowed). The Review Board upgraded this from "simple bug fix" to "behavior change affecting every model call" (R3, High) — the fix itself is correct and necessary, but it ships differently: behind a flag, with a before/after content diff captured via the *existing* audit mechanism before default-enabling.
+
+**Impacted components:**
+- [ContextLoader.java](agents/src/main/java/com/northstar/employee/config/ContextLoader.java) — `getOrgRules()`, directory-vs-file branching (reuse the pattern already proven in `getCompactGuardrail()`)
+- [ContextBuilder.java](agents/src/main/java/com/northstar/employee/config/ContextBuilder.java) — consumer; add the feature-flag check at the call site
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — new boolean property `claude.org-rules.enabled` (default `false` at merge, flipped to `true` after staged verification); align the hardcoded default `orgRulesPath` fallback with the directory semantics used in `application.yml`
+- [application.yml](agents/src/main/resources/application.yml) — new flag entry
+
+**Dependencies:**
+- None upstream. **Downstream:** confirm with the guardrails content owner whether `.claude/guardrails` (used by `getCompactGuardrail()`) and the org-rules path are meant to carry disjoint content (Assumption A1) — do this confirmation *before* enabling the flag, not before merging the code fix. Also note: if Work Item 4 (registry decision) resolves to "activate" in a later phase, its skill-body injection will touch `ContextBuilder` too — this item should land and be verified in production *before* any future work touches the same file, to avoid two behavior changes landing in the same window and confounding root-cause analysis of any regression.
+
+**Risks:**
+- Duplicated content between org-rules and guardrails layers if paths overlap (Medium).
+- Context-size guard (`exceedsSafeLimit()`) may start tripping on requests that previously succeeded, now that a previously-empty layer contributes real content (Medium).
+- A/B mismatch between environments if the flag is enabled inconsistently across deployments (Low — mitigated by making the flag part of `application.yml`, not an env var).
+
+**Mitigations:**
+- Ship default-`false`; enable only after comparing `logs/final-context-*.txt` output for a representative prompt sample pre/post-flag in a lower environment.
+- Add a WARN log when `exceedsSafeLimit()` rejects a request, tagged with which layers contributed how many characters, so a size-guard regression is immediately diagnosable rather than a generic rejection.
+- Confirm content-overlap question with the guardrails owner before flipping the flag; if overlap exists, scope the disjoint-content fix as an immediate follow-up before full rollout, not after.
+
+**Success criteria:**
+- With the flag on, `getOrgRules()` returns non-empty content for the configured directory in a unit test and in a live-environment audit-file check.
+- No increase in `exceedsSafeLimit()` rejection rate beyond an agreed threshold (e.g. <1% of sampled traffic) when compared pre/post-flag in staging.
+- No duplicate lines between the "Organization Context" and "Runtime Guardrails" sections of the assembled prompt (verified via the existing dedup step actually catching cross-layer duplicates, not just intra-layer).
+
+**Testing approach:**
+- Unit tests: `getOrgRules()` against a temp-directory fixture (multiple files) and a temp-missing-path fixture (assert graceful empty + WARN, not exception).
+- Integration test: `ContextBuilder.buildContext()` with flag on vs. off — assert content differs only in the expected section.
+- Manual staged verification: enable flag in a lower environment, diff a batch of `logs/final-context-*.txt` outputs against a pre-fix baseline captured from the same environment.
+
+**Rollback strategy:**
+- Primary: flip `claude.org-rules.enabled` back to `false` — zero-deploy rollback, immediate.
+- Secondary (if the flag itself is found broken): standard `git revert`, no data/state to unwind.
+
+---
+
+## Work Item 2 — Consolidate model configuration (decision-gated, reversible design)
+
+**Objective:** Replace the two uncoordinated model-selection mechanisms (`ClaudeProperties.model` via Spring binding, `RouterService`'s direct `System.getenv("CLAUDE_MODEL")`) with a single, Spring-managed configuration surface — without assuming router and reply-loop must use the *same* model value.
+
+**Rationale:** Review Board found this may not be a bug at all but a deliberate cost/latency optimization (router = cheap model, reply loop = capable model) with no recorded rationale (R1, High; A2). Forcing identical values without checking intent risks silently increasing cost/latency across all traffic. The fix is to consolidate the *mechanism* (one config object, Spring-managed, no raw env-var reads), not to force a single *value*, unless research confirms the values were never intentionally different.
+
+**Impacted components:**
+- [RouterService.java](agents/src/main/java/com/northstar/employee/service/RouterService.java) — remove the `System.getenv("CLAUDE_MODEL")` read; inject `ClaudeProperties`
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — add `routerModel` field, defaulting to `model` when unset (single object, two resolvable values)
+- [AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java) — no functional change; confirms `resolveModel()`/`claude.models` allowlist binding actually works (close the discovery's "Needs Verification" gap on YAML-list-to-`@Value` binding as part of this item, since it's the same config surface)
+- [application.yml](agents/src/main/resources/application.yml) — add `claude.router-model` (optional; unset = inherits `claude.model`)
+
+**Dependencies:**
+- **Pre-requisite decision (must complete before implementation, not during):** check git history / commit authorship / any available design notes for `RouterService`'s original `CLAUDE_MODEL` env var to determine if divergent models were intentional. **Default if no record is found:** preserve current behavior exactly (router keeps whatever model it resolves to today) by setting `claude.router-model` to the current effective value of `CLAUDE_MODEL` (or its default `claude-opus-5`) in `application.yml`, rather than collapsing to `claude.model`. This makes consolidation a pure mechanism change with zero behavior change by default — a deliberate, reversible choice, not an accidental regression.
+- Named approver required for this decision: engineering lead who owns `AgenticLoopService`/`RouterService` (or whoever currently owns cost/model governance) — do not merge without this sign-off recorded in the PR description.
+- Backward compatibility: any deployment/CI config currently setting `CLAUDE_MODEL` env var will lose effect. Add one release cycle of WARN-level logging ("CLAUDE_MODEL env var detected but no longer used; set claude.router-model instead") before this stops being read at all — reuse Spring's standard relaxed env-to-property binding rather than a bespoke `System.getenv()` call, so `CLAUDE_MODEL` set as an env var can still populate `claude.router-model` automatically without custom code, if that mapping is configured.
+
+**Risks:**
+- Breaking an undiscovered external dependency on the `CLAUDE_MODEL` env var (Medium — mitigated by the WARN-before-removal window).
+- `claude.models` YAML-list binding via `@Value` may already be silently broken (empty at runtime) — if so, `resolveModel()` on the streaming endpoint currently rejects all explicit overrides, and this item's testing must surface that rather than assume it works (High if unverified, resolved to Low once tested).
+
+**Mitigations:**
+- Default-preserve current values (see above) rather than force equality.
+- Explicit unit test asserting `claude.models` resolves to the full four-model list before this item is marked done.
+- One-release deprecation warning for the env var rather than silent removal.
+
+**Success criteria:**
+- `RouterService` contains no direct `System.getenv` call; both router and reply-loop model values come from `ClaudeProperties`.
+- Behavior is unchanged for existing traffic unless a documented decision explicitly changes it (i.e., router still uses whatever model it used before, verified via a side-by-side log comparison pre/post-merge).
+- `claude.models` allowlist is confirmed non-empty and correct via test, closing the discovery-flagged verification gap.
+
+**Testing approach:**
+- Unit test: `RouterService` with injected `ClaudeProperties`, env var absent from test environment — assert model resolution matches the documented default, with no `System.getenv` call occurring (verifiable by removing the permission/mock).
+- Unit test: `AgenticLoopService.resolveModel()` allowlist check against the real `application.yml` binding.
+- Integration test: full Spring context boot, assert `RouterService` and `AgenticLoopService` resolve to the pre-agreed values (same or intentionally different, per the decision recorded above).
+
+**Rollback strategy:**
+- Config + constructor-injection change only, no data migration. Revert commit restores env-var behavior. If the deprecation-warning window surfaces a real external dependency, extend the window rather than force removal on schedule.
+
+---
+
+## Work Item 3 — Resolve registry naming mismatch + catalog staleness (with recurrence guard)
+
+**Objective:** Align `capability-registry.yml` and `.claude/catalog/agents.md` agent keys with the authoritative `name:` field in `.claude/agents/*.agent.md` frontmatter, refresh `catalog/skills.md` to match the current 17-skill directory structure, and add a structural check that prevents this class of drift from recurring.
+
+**Rationale:** Confirmed zero current code consumers (no runtime blast radius today), but this becomes load-bearing the moment Phase 1 wires a router against these files — the Review Board flagged this as a **hard gate on Phase 1 kickoff**, not just an internal Phase 0 nice-to-have (Dependency Map finding). The Board also flagged direction-of-truth as unverified (A3) and recurrence as unguarded (R6) — both resolved below.
+
+**Impacted components:**
+- [.claude/capability-registry.yml](.claude/capability-registry.yml) — rename `*-agent` keys
+- [.claude/catalog/agents.md](.claude/catalog/agents.md) — same
+- [.claude/catalog/skills.md](.claude/catalog/skills.md) — remove stale `reporting`/`review` entries, add `code-review`/`governance`/`synthesiser`
+- `.claude/agents/*.agent.md` (12 files) — read-only reference, authoritative source (confirmed below)
+- New: a lightweight consistency-check script (CI or pre-commit) diffing catalog/registry keys against `.agent.md` frontmatter names
+
+**Dependencies:**
+- **Direction-of-truth check (resolves A3):** `.claude/agents/*.agent.md` files are the ones actually loaded by the Claude Code harness to define each agent's runtime identity — this makes them authoritative by construction, independent of which file was edited more recently. Treat `.agent.md` frontmatter `name:` as canonical; no further verification needed before proceeding.
+- **Hard gate:** this item must be fully merged (naming + catalog refresh + consistency check) before any Phase 1 work begins on the intent router's `primaryAgent`/`secondaryAgents` schema extension — record this as an explicit entry criterion on the Phase 1 kickoff ticket, not just a note in this document.
+- Independent of Work Items 1, 2, 4, 5.
+
+**Risks:**
+- Undiscovered external tooling (outside this repo) parsing the old `*-agent` key convention would break silently (Low likelihood, unverifiable from repo alone).
+- Without the recurrence guard, a future contributor reintroduces the mismatch (resolved via mitigation below — this is why the guard is now in-scope, not deferred).
+
+**Mitigations:**
+- Ship the consistency check in the same PR as the rename, not as a follow-up — a shell script or CI job comparing the set of `name:` values across `.claude/agents/*.agent.md` against every key in `capability-registry.yml`'s `agent_capabilities` and every entry in `catalog/agents.md`, failing the build on mismatch.
+- No code changes to the Spring Boot app required for this item — pure `.claude/` tree edits plus one CI script.
+
+**Success criteria:**
+- 100% key match between `.agent.md` frontmatter names and `capability-registry.yml`/`catalog/agents.md` entries, verified by the new automated check (not manual review).
+- `catalog/skills.md` lists exactly the 17 real skill directories, no more, no fewer.
+- The consistency check runs in CI on any PR touching `.claude/agents/`, `.claude/catalog/`, or `.claude/capability-registry.yml`.
+
+**Testing approach:**
+- Run the new consistency-check script against the post-fix state — assert zero mismatches, zero missing/extra catalog entries.
+- Manually run the same script against the pre-fix state (on a branch, not main) to confirm it correctly *detects* the original bug — proves the check itself is meaningful, not a false-pass.
+
+**Rollback strategy:**
+- Pure documentation/YAML edits, trivially `git revert`-able. If the new CI check produces false positives on unrelated PRs, disable the check independently of the content fix (separate commit/toggle) rather than reverting the naming correction itself.
+
+---
+
+## Work Item 4 — Decide and document `ModeRegistry`/`SkillRegistry`/`ResearchContext` status: **Quarantine, not delete**
+
+**Objective:** Formally resolve the status of three unwired classes (`ModeRegistry`, `SkillRegistry`, `ResearchContext`) with a reversible action and a durable, discoverable record — replacing the original "retire vs. activate" framing with a Board-mandated third option.
+
+**Rationale:** The Review Board rejected outright deletion as the Phase 0 default (R2, High) — these classes represent unrecovered design intent, and deletion is irreversible against risks the discovery pass couldn't fully rule out (an in-progress branch, an undocumented rationale). "Activate" was also rejected as Phase 0 scope (it's Phase 2-sized work, and collides with Work Item 1 on `ContextBuilder` if done prematurely — A6). **Resolved default: quarantine.**
+
+**Impacted components:**
+- [ModeRegistry.java](agents/src/main/java/com/northstar/employee/tool/ModeRegistry.java) — mark `@Deprecated`, add Javadoc explaining status and pointing to the decision record; no functional change, no move to a new package (avoids churn/import breakage for zero benefit since nothing references them)
+- [SkillRegistry.java](agents/src/main/java/com/northstar/employee/tool/SkillRegistry.java) — same treatment
+- [ResearchContext.java](agents/src/main/java/com/northstar/employee/model/ResearchContext.java) — same treatment
+- New: `docs/adr/0001-mode-skill-registry-activation.md` — durable decision record (resolves R10)
+- [CLAUDE.md](.claude/CLAUDE.md) — add a cross-link from the canonical-structure section to the ADR, so the "source of truth" doc doesn't imply these are live
+
+**Dependencies:**
+- **Named approver required:** architecture/engineering lead — decision must be signed off and recorded in the ADR before this item is marked complete, not left as an individual engineer's unilateral call (resolves the governance gap).
+- Gates Phase 1's mode/skill-name validation design (Phase 1 needs *a* registry, even a placeholder, to validate against) and Phase 2's registry-rebuild scope (the quarantined code becomes Phase 2's explicit starting reference, not a from-scratch design).
+- **No collision with Work Item 1**: because "activate" is explicitly deferred past Phase 0, quarantine does not touch `ContextBuilder` — the A6 contention identified by the Board is resolved by this scope decision, not by sequencing alone.
+
+**Risks:**
+- Low — quarantine changes nothing functionally (adds annotations/docs only); the only risk is documentation drift if the ADR isn't kept current when Phase 2 actually resolves the registry design (Low, mitigated by requiring the ADR update as part of Phase 2's definition of done, tracked now).
+
+**Mitigations:**
+- ADR explicitly states this is an interim decision to be revisited at Phase 2 kickoff, with a named owner for that follow-up.
+- Before finalizing, run a repo-wide grep across **all branches** (not just `main`/`dev`) for references to these three class names, addressing the Board's specific concern about branch-invisible dependencies (R2) even though the outcome (quarantine, not delete) makes this check lower-stakes than it would be for deletion.
+
+**Success criteria:**
+- ADR merged, cross-linked from `CLAUDE.md`, naming a decision-maker and a Phase 2 follow-up owner.
+- All three classes carry `@Deprecated` + explanatory Javadoc.
+- Zero functional/behavioral change to the running application (verified by no test changes needed for existing passing tests).
+
+**Testing approach:**
+- No new automated tests required (no behavior change). Verification is documentation-review: confirm ADR exists, is linked, and cross-branch grep was performed and its results recorded in the ADR (even if the result is "no other references found").
+
+**Rollback strategy:**
+- Trivial — `@Deprecated` annotations and Javadoc are cosmetic; revert commit if needed with zero operational impact.
+
+---
+
+## Work Item 5 — Startup validation (mandatory kill-switch, profile-aware, scoped last)
+
+**Objective:** Add fail-fast/soft-fail startup checks for the config surfaces touched by Work Items 1–4, with a mandatory enable/disable toggle and environment-profile awareness built in from the start — not as a conditional afterthought.
+
+**Rationale:** The Review Board found the original "fail-fast, add a toggle if needed" framing operationally unsafe (R4, Medium-High) — a hard-fail validator with no confirmed kill-switch could take the service down on a config class that used to fail silently. The Board also found the path-resolution logic this validator would check is itself fragile (`user.dir`-relative — R5) and must be addressed as a co-requisite, not assumed reliable.
+
+**Impacted components:**
+- New: `StartupConfigValidator` (or equivalent — implementation detail left to the engineer; must implement checks below)
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — validation target
+- [ContextLoader.java](agents/src/main/java/com/northstar/employee/config/ContextLoader.java) — validation target; **path-resolution hardening is in-scope here**, not deferred: resolve paths against an explicit, environment-set base (e.g. `app.repo-root` property) rather than implicit `System.getProperty("user.dir")`, closing R5 as part of this item rather than validating on top of a known-fragile mechanism
+- [application.yml](agents/src/main/resources/application.yml) — new keys: `claude.validation.enabled` (default `true`), `claude.validation.mode` (`strict` | `warn-only`, default `warn-only` for the first release), `app.repo-root` (explicit path base)
+
+**Dependencies:**
+- Consumes the corrected config surface from Work Items 1, 2, and 4's ADR — scheduled last among the five items, confirmed correct by the Board's sequencing review.
+- Validation rules for Work Item 3's naming consistency are **not** duplicated here — that check already lives in CI (Work Item 3's own scope) and doesn't need a runtime equivalent since these files aren't loaded by the Spring app.
+
+**Risks:**
+- Boot-time latency increase from filesystem/API-key checks, relevant under autoscaling cold-start scenarios (Low-Medium, unmeasured — flagged for post-merge measurement, not blocking).
+- `warn-only` default may mean real misconfigurations still reach production without hard-blocking, delaying detection compared to a stricter posture (Low — accepted trade-off for the first release cycle, per the Board's two-phase rollout recommendation).
+
+**Mitigations:**
+- Ship `claude.validation.mode=warn-only` as the release-1 default; switch to `strict` in a follow-up release after a full cycle of production log observation with zero false positives.
+- `claude.validation.enabled=false` remains available as a full kill-switch independent of mode, satisfying the Board's mandatory-toggle requirement.
+- Explicit dev/test profile override (`claude.validation.mode=warn-only` pinned for `local`/`test` Spring profiles) so local development and CI unit-test runs are never blocked by, e.g., a missing `ANTHROPIC_API_KEY` — resolves A5 directly rather than leaving it as an open question.
+
+**Success criteria:**
+- Validator checks, at minimum: `ANTHROPIC_API_KEY` presence; `claude.model` and `claude.models` non-empty and correctly bound; `orgRulesPath`/`projectRulesPath`/guardrails path all resolve (against the new explicit `app.repo-root` base) and are readable.
+- `warn-only` mode logs a structured, greppable WARN for each failed check without preventing startup; `strict` mode throws and prevents startup.
+- Local/test Spring profiles never fail to start due to validation, verified by CI itself running successfully under the new validator.
+- Measured boot-time delta from adding validation is recorded (even if accepted as negligible) — not left unmeasured.
+
+**Testing approach:**
+- Unit tests: validator against valid config (passes/no warnings) and each individual broken-config scenario (missing key, empty model list, non-existent path) — assert correct classification per mode (`warn-only` logs and continues; `strict` throws).
+- Integration test: full context boot with `@TestPropertySource` overrides for both modes, confirming the documented behavior in each.
+- Regression test: run validator against the post-Work-Item-1/2/4 corrected `application.yml` — confirm zero warnings, serving as an automated confirmation that those fixes hold over time.
+- Boot-time measurement: simple before/after timing comparison in CI or a lower environment, recorded in the PR.
+
+**Rollback strategy:**
+- Primary: `claude.validation.enabled=false` — immediate, zero-deploy rollback.
+- Secondary: revert commit if the validator component itself is defective (e.g., false-positives even in `warn-only` mode) — no other component depends on it, so removal is clean.
+
+---
+
+## 1. Updated Dependency Map
+
+```
+Work Item 3 (naming/catalog fix + CI consistency check)
+   independent, zero runtime consumers today
+   → HARD GATE: must merge before Phase 1 kickoff (router schema extension uses these names)
+
+Work Item 1 (getOrgRules fix, flag-gated)
+   touches: ContextLoader, ContextBuilder
+   → must be merged + flag verified in production BEFORE any future "activate ModeRegistry/SkillRegistry"
+     work (explicitly deferred to Phase 2 per Work Item 4) touches ContextBuilder again — avoids
+     confounded regressions. No conflict within Phase 0 itself since Work Item 4 = quarantine only.
+
+Work Item 2 (model consolidation)
+   touches: RouterService, ClaudeProperties, AgenticLoopService
+   → gated on a decision (router/reply model intentionally distinct or not) — decision precedes
+     implementation; default-preserves current values if no record found
+   → independent of Work Items 1, 3, 4
+
+Work Item 4 (registry quarantine + ADR)
+   touches: ModeRegistry, SkillRegistry, ResearchContext (annotations/docs only)
+   → gates Phase 1's mode/skill validation design and Phase 2's registry rebuild scope
+   → NO collision with Work Item 1 (quarantine, not activate, resolves the original A6 concern)
+
+Work Item 5 (startup validation)
+   touches: new validator, ClaudeProperties, ContextLoader (path-resolution hardening bundled in)
+   → consumes corrected state from Work Items 1, 2, 4 — scheduled LAST
+   → does not depend on Work Item 3 (no runtime consumer of those files to validate against yet)
+```
+
+## 2. Risk Register (Phase 0, post-hardening)
+
+| ID | Risk | Severity | Mitigation status |
+|---|---|---|---|
+| RG-1 | Model consolidation reverses an intentional cost optimization | High → **Resolved**: default-preserve current values pending decision record | Closed by Work Item 2 design |
+| RG-2 | Deleting registries destroys unrecoverable design intent | High → **Resolved**: quarantine replaces delete | Closed by Work Item 4 redesign |
+| RG-3 | getOrgRules fix ships as an uncontrolled behavior change | High → **Resolved**: flag-gated staged rollout | Closed by Work Item 1 design |
+| RG-4 | Startup validator has no kill-switch, could block all deployments | High → **Resolved**: mandatory toggle + two-phase warn/strict rollout | Closed by Work Item 5 design |
+| RG-5 | Path-resolution validation inherits fragile `user.dir` logic | Medium → **Resolved**: explicit `app.repo-root` base bundled into Work Item 5 | Closed |
+| RG-6 | Naming fix has no recurrence guard | Low → **Resolved**: CI consistency check bundled into Work Item 3 | Closed |
+| RG-7 | Exception-message leak (privacy/security) found in discovery but not in original Phase 0 goals | Medium → **Open by design** | Explicitly deferred — see Go/No-Go section, must be a tracked ticket, not silently dropped |
+| RG-8 | No named approver for model-consolidation and registry-quarantine decisions | Medium → **Resolved**: named approver required in both Work Items 2 and 4 | Closed |
+| RG-9 | Boot-time latency from new validation, unmeasured | Low → **Open, accepted** | Measurement required as part of Work Item 5's success criteria; not a blocker |
+| RG-10 | Multi-replica config-reload consistency not verified | Low → **Open, Needs Verification** | Not blocking Phase 0; flag for implementation-time confirmation given Spring's typical immutable-boot-config behavior |
+
+## 3. Assumption Register (carried forward, with resolution status)
+
+| ID | Assumption | Resolution in this plan |
+|---|---|---|
+| A1 | org-rules and guardrails layers are content-disjoint | Confirmation required before flag-enable in Work Item 1, not before merge |
+| A2 | router/reply model should be identical | Rejected as default; Work Item 2 preserves current values absent a documented decision |
+| A3 | `.agent.md` frontmatter is the naming source of truth | Resolved: yes, by construction (harness-loaded files), stated explicitly in Work Item 3 |
+| A4 | Deletion is lower-risk than activation | Rejected; quarantine adopted as the third option in Work Item 4 |
+| A5 | All environments require `ANTHROPIC_API_KEY` at boot | Rejected as universal; profile-aware `warn-only` default in Work Item 5 resolves this |
+| A6 | Work Items are fully independent | Partially rejected; ContextBuilder contention identified and resolved by scoping Work Item 4 to quarantine-only within Phase 0 |
+
+## 4. Migration Readiness Assessment
+
+| Dimension | Status |
+|---|---|
+| Scope clarity | **Ready** — all five items now have explicit decision points resolved with stated defaults; no item requires further architectural clarification to begin. |
+| Sequencing | **Ready** — Work Item 3 is now an explicit hard gate on Phase 1 kickoff; Work Item 5 confirmed last; Work Items 1/2/4 confirmed parallelizable with no residual collision. |
+| Reversibility | **Ready** — every item has a stated, tested rollback path; Work Item 4's shift to quarantine removes the plan's only irreversible action. |
+| Backward compatibility | **Ready** — Work Item 2 adds a deprecation window for the `CLAUDE_MODEL` env var; Work Item 1's flag defaults preserve current (empty) behavior until explicitly verified and enabled. |
+| Operational safety | **Ready** — Work Item 5's toggle and profile-awareness are now mandatory scope, not conditional. |
+| Governance | **Ready** — named approvers required for Work Items 2 and 4; ADR requirement resolves the audit-trail gap; Work Item 3's CI check is self-enforcing going forward. |
+| Support for future deterministic orchestration | **Ready** — Work Item 3 unblocks Phase 1's router schema; Work Item 4's quarantine preserves reusable reference logic for Phase 2's registry rebuild; Work Item 1/2 fixes remove config drift that would otherwise be inherited into the new orchestrator. |
+| **Overall verdict** | **Go**, subject to the two Go/No-Go items below being explicitly acknowledged before the sprint starts. |
+
+## 5. Recommended Implementation Order
+
+1. **Work Item 3** (naming/catalog fix + CI check) — no dependencies, lowest risk, unblocks Phase 1 planning in parallel with the rest of Phase 0.
+2. **Work Item 4** (quarantine decision + ADR) — no dependencies, secures approver sign-off early since it gates the most downstream work (Phase 1 validation design, Phase 2 scope).
+3. **Work Item 2** (model consolidation) — decision sub-step can run in parallel with 1–2 above; implementation follows once the approver confirms intended values.
+4. **Work Item 1** (getOrgRules fix, flag off) — code and unit tests can land anytime; flag-enable step scheduled after Work Item 4 is merged (confirms no `ContextBuilder` contention window) and after the org-rules/guardrails content-overlap question is answered.
+5. **Work Item 5** (startup validation) — strictly last; consumes the corrected config surface from 1, 2, and 4.
+
+## 6. Go / No-Go Concerns Before Implementation
+
+**Go, with two explicit acknowledgments required before sprint start:**
+
+1. **RG-7 (exception-message leak) is knowingly deferred, not forgotten.** This was flagged by the original discovery report as a privacy/security-relevant gap but is outside this Phase 0's five stated goals. Requirement: a tracked ticket must exist referencing the discovery evidence (`GlobalExceptionHandler`, `AgenticLoopService` catch blocks) before Phase 0 is considered closed, even though no Work Item above implements the fix. Absence of this ticket is a valid reason to hold Phase 0 sign-off.
+2. **Named approvers for Work Items 2 and 4 must be identified before the sprint starts**, not discovered mid-sprint. If no one can be identified as the owner of model/cost governance (Work Item 2) or registry architecture (Work Item 4), the default behaviors specified in this plan (preserve current model values; quarantine rather than delete) apply automatically after a defined waiting period (recommend 5 business days), rather than blocking indefinitely.
+
+No other blocking concerns identified. All Board-raised High-severity findings have a resolved mitigation embedded directly in the corresponding Work Item's design, not deferred as follow-up work.

@@ -34,6 +34,18 @@ public class ContextBuilder {
   }
 
   public String buildContext(String prompt, String selectedSkill, String selectedMode) {
+    return buildContext(prompt, selectedSkill, selectedMode, UUID.randomUUID().toString());
+  }
+
+  /**
+   * Same as {@link #buildContext(String, String, String)}, but threads a caller-supplied
+   * correlation ID into the persisted context audit file instead of minting an independent one,
+   * so the audit file can be correlated against the caller's own request-audit log line
+   * (Sanity Review Finding F2).
+   */
+  public String buildContext(String prompt, String selectedSkill, String selectedMode, String correlationId) {
+    String normalizedCorrelationId =
+        correlationId == null || correlationId.isBlank() ? UUID.randomUUID().toString() : correlationId.trim();
     String normalizedPrompt = prompt == null ? "" : prompt.trim();
     String normalizedSkill = selectedSkill == null || selectedSkill.isBlank() ? "unknown" : selectedSkill.trim();
     String normalizedMode = selectedMode == null || selectedMode.isBlank() ? "default" : selectedMode.trim();
@@ -63,8 +75,12 @@ public class ContextBuilder {
       finalContext = trimContext(finalContext, MAX_CONTEXT_CHARS);
     }
 
-    persistContext(finalContext, normalizedSkill, normalizedMode, summarizePrompt(normalizedPrompt));
-    log.info("Built final context with {} chars and rules-version '{}'", finalContext.length(), claudeProperties.rulesVersion());
+    persistContext(finalContext, normalizedSkill, normalizedMode, summarizePrompt(normalizedPrompt), normalizedCorrelationId);
+    log.info(
+        "Built final context with {} chars and rules-version '{}', correlationId={}",
+        finalContext.length(),
+        claudeProperties.rulesVersion(),
+        normalizedCorrelationId);
     return finalContext;
   }
 
@@ -131,9 +147,10 @@ public class ContextBuilder {
     return trimmed;
   }
 
-  private void persistContext(String finalContext, String selectedSkill, String selectedMode, String requestSummary) {
+  private void persistContext(
+      String finalContext, String selectedSkill, String selectedMode, String requestSummary, String correlationId) {
     try {
-      String requestId = UUID.randomUUID().toString();
+      String requestId = correlationId;
       String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssSSS").withZone(ZoneOffset.UTC).format(Instant.now());
       String shortHash = "";
       try {

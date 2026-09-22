@@ -1,0 +1,181 @@
+
+
+
+
+
+
+
+
+
+based on the report what you produce, plaqnnign for furthur implementation ,. analyse the code base properly and maintain the workflow continuity on the approach suggesting
+
+go through the requirement step by step from catalogRouting prompot file attached and use the agent content attached to perform this operation to analyse and generate report for planning the furthur implementation ,. analyse the code base properly and maintain the workflow continuity on the approach suggesting
+
+======================================]
+
+
+Draft the focused non-breaking patch now (persist per-request contexts, prefer external guardrails, integrate router with fallback). 
+also make sure the routiong is happening by a llm based one to decide the skills, mode, indent, tools etc, 
+
+
+
+agent to produce structured findings as 
+{
+  "requirement": "Router confidence fallback",
+  "status": "PARTIAL",
+  "confidence": 94,
+  "evidence": [
+    "RouterService.java:88",
+    "RouterResponse.java:14"
+  ],
+  "finding": "Confidence captured but fallback skill loading absent",
+  "recommendation": "Implement secondary skill resolution below threshold"
+  }
+  
+  
+  
+  (A) Make the router confidence threshold configurable via application.yml and wire it into AgenticLoopService.
+(B) Add a focused integration test that mocks LLM router responses and verifies tool narrowing and final-context persistence.
+(C) Sanitize persisted final-context files to strip sensitive tokens before writing (if any secret injection risk exists).
+
+
+
+
+
+
+====================================================
+
+
+We have completed the architecture review and identified the implementation gaps. For this phase, focus exclusively on findings classified as Mandatory Gap in the attached review file.
+
+Do not analyze, discuss, or implement any findings classified as Recommended Gap, Future Enhancement, or Not Applicable.
+
+For each Mandatory Gap:
+
+Analyze the current implementation and all related code paths.
+Identify affected components, dependencies, integration points, and runtime impacts.
+Produce a complete implementation approach before making any changes.
+Cover all relevant edge cases, failure scenarios, error handling, fallback behavior, configuration impacts, concurrency considerations, and backward compatibility requirements.
+Ensure the implementation aligns with the architecture proposal and does not introduce regressions.
+Validate interactions with existing context loading, routing, logging, configuration, and Anthropic request workflows.
+Highlight any assumptions, risks, or ambiguities discovered during implementation.
+
+The objective is to achieve production-ready implementation completeness for all Mandatory Gaps, with robust handling of edge cases and operational concerns, rather than providing a minimal or happy-path implementation.
+
+Before implementing, provide:
+
+Mandatory Gap ID(s) being addressed
+Current-state analysis
+Proposed design changes
+Files expected to be modified
+Edge cases considered
+Validation and testing approach
+
+Then proceed with the implementation plan for the Mandatory Gaps only. Treat the review report as the source of truth and ignore all non-mandatory findings.
+
+
+
+
+==============================================
+
+lets have a two architecture skills one for the architecture ahgent and another for the review agent , attcahewd file has both the configs, lets split and point the respective skills to agents , 
+cross verify that this are well mapped after new skill file creation
+
+let the discover mode takes care of 
+Architecture understanding
+
+Module mapping
+
+Dependency graph
+
+Runtime flows
+
+
+
+
+and the review skill takjes care of 
+
+Gap analysis
+
+Compliance validation
+
+Missing implementation
+
+Recommendations
+
+
+
+Apart from this if anythins are added up already in file, keep them , only add missing defenitions 
+
+
+
+===========================================
+
+
+
+currently we have a review agent and a review skill that does code review, pr one, the code changes , both agent and skill are attched for reference 
+Now lets have a common agent but two different skill >>> 
+	review agent does review , i.e. code review , architecture review , irrespective of only chnaged files this helps use to explore the code 
+	skill 1 : existing one for code review 
+	skill 2 : architecture review skill, as mentioned above , 
+	
+	
+	also follow constracints to make the review more robust , lightweight , reliable and consistent
+	be grounded in codebase 
+
+Rather than reading entiore repository , lets split 
+
+let the sugagents fork the context, as they wont over populate the main conversation
+
+Step 1
+Read architecture
+
+Step 2
+Generate checklist
+
+Step 3
+Discover candidate files
+
+Step 4
+Inspect only relevant files
+
+Step 5
+Generate gap report
+
+
+
+Avoid Hallucinated Gaps
+
+so classify gaps found as:
+
+Mandatory Gap
+Recommended Gap
+Future Enhancement
+Not Applicable
+
+
+aghent to produce structured findings as 
+{
+  "requirement": "Router confidence fallback",
+  "status": "PARTIAL",
+  "confidence": 94,
+  "evidence": [
+    "RouterService.java:88",
+    "RouterResponse.java:14"
+  ],
+  "finding": "Confidence captured but fallback skill loading absent",
+  "recommendation": "Implement secondary skill resolution below threshold"
+  }
+  
+  
+  Recommended
+
+✅ Expect a large size document (500+ lines) as the source of truth
+ ✅ Extract requirements/checkpoints from it first
+ ✅ Scan the repository selectively against those checkpoints
+ ✅ Generate evidence-based gap reports
+
+Avoid
+❌ Whole-repository analysis in a single LLM call
+ ❌ Binary "implemented/not implemented" conclusions without evidence
+ 

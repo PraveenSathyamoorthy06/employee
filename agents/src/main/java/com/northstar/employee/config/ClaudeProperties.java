@@ -12,7 +12,8 @@ public record ClaudeProperties(
     String projectRulesPath,
     String rulesVersion,
     OrgRules orgRules,
-    Validation validation) {
+    Validation validation,
+    Router router) {
 
   /**
    * Kill switch for the Phase 0 Work Item 1 getOrgRules() directory-loading fix. Defaults to
@@ -29,6 +30,27 @@ public record ClaudeProperties(
    * canary/rolling verification pass first.
    */
   public record Validation(boolean enabled, String mode) {}
+
+  /**
+   * Phase 1 config for {@code IntentRouterService} and its supporting {@code RoutingValidator} /
+   * {@code ConfidencePolicy}. All paths default to the existing repo-local {@code .claude/}
+   * layout, resolved the same way as {@code orgRulesPath} (relative to {@code app.repo-root}).
+   * {@code confidenceThreshold} defaults to {@code 0.75}, the exact value previously hardcoded
+   * at both call sites in {@code AgenticLoopService} — unset, this changes nothing.
+   */
+  public record Router(
+      String promptPath, String agentsPath, String modesPath, String skillsPath, double confidenceThreshold) {
+    public Router {
+      promptPath =
+          (promptPath == null || promptPath.isBlank())
+              ? "../.claude/prompts/intent-router-system.txt"
+              : promptPath;
+      agentsPath = (agentsPath == null || agentsPath.isBlank()) ? "../.claude/agents" : agentsPath;
+      modesPath = (modesPath == null || modesPath.isBlank()) ? "../.claude/modes" : modesPath;
+      skillsPath = (skillsPath == null || skillsPath.isBlank()) ? "../.claude/skills" : skillsPath;
+      confidenceThreshold = confidenceThreshold <= 0 ? 0.75 : confidenceThreshold;
+    }
+  }
 
   public ClaudeProperties {
     model = (model == null || model.isBlank()) ? "claude-opus-5" : model;
@@ -55,5 +77,6 @@ public record ClaudeProperties(
             : new Validation(
                 validation.enabled(),
                 (validation.mode() == null || validation.mode().isBlank()) ? "warn-only" : validation.mode());
+    router = (router == null) ? new Router(null, null, null, null, 0) : router;
   }
 }

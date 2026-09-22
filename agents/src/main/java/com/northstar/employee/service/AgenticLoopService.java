@@ -19,7 +19,7 @@ import com.northstar.employee.enums.StopReason;
 import com.northstar.employee.tool.ToolRegistry;
 import com.northstar.employee.config.ContextBuilder;
 import com.northstar.employee.config.ContextLoader;
-import com.northstar.employee.service.RouterService;
+import com.northstar.employee.tool.ConfidencePolicy;
 import com.northstar.employee.tool.ToolResult;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,19 +55,21 @@ public class AgenticLoopService {
   private final ToolRegistry toolRegistry;
   private final ContextLoader contextLoader;
   private final ContextBuilder contextBuilder;
-  private final RouterService routerService;
+  private final IntentRouterService intentRouterService;
+  private final ConfidencePolicy confidencePolicy;
   private final MemorySummarizer memorySummarizer;
   private final String model;
   private final List<String> allowedModels;
   private long workflowInputTokens = 0L;
   private long workflowOutputTokens = 0L;
   private long workflowThinkingTokens = 0L;
- 
+
   public AgenticLoopService(
       ToolRegistry toolRegistry,
       ContextLoader contextLoader,
       ContextBuilder contextBuilder,
-      RouterService routerService,
+      IntentRouterService intentRouterService,
+      ConfidencePolicy confidencePolicy,
       MemorySummarizer memorySummarizer,
       @Value("${claude.model}") String model,
       @Value("${claude.models}") String modelsCsv) {
@@ -74,7 +77,8 @@ public class AgenticLoopService {
     this.toolRegistry = toolRegistry;
     this.contextLoader = contextLoader;
     this.contextBuilder = contextBuilder;
-    this.routerService = routerService;
+    this.intentRouterService = intentRouterService;
+    this.confidencePolicy = confidencePolicy;
     this.memorySummarizer = memorySummarizer;
     this.model = model;
     this.allowedModels = Arrays.stream(modelsCsv.split(","))
@@ -114,31 +118,33 @@ public class AgenticLoopService {
   }
 
   public AgentReplyResponse generateReply(String prompt, String selectedDepartment) {
-    log.info("Starting agentic loop for department='{}'", selectedDepartment);
+    String correlationId = UUID.randomUUID().toString();
+    log.info("Starting agentic loop for department='{}', correlationId={}", selectedDepartment, correlationId);
     log.debug("Prompt for agentic loop: {}", prompt);
 
-    com.northstar.employee.tool.RouterResponse routerResponse = routerService.classify(prompt);
+    com.northstar.employee.tool.RouterResponse routerResponse = intentRouterService.classify(prompt);
     String selectedSkill = routerResponse.skills().isEmpty() ? "employee-search" : routerResponse.skills().get(0);
     String selectedMode = routerResponse.mode();
-    String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode);
+    String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode, correlationId);
     long estimatedTokens = contextBuilder.estimateTokenCount(systemContext);
     if (contextBuilder.exceedsSafeLimit(systemContext)) {
       log.warn(
-          "Context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}",
+          "Context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}, correlationId={}",
           contextBuilder.getRulesVersion(),
           "employee-search",
           "execution",
           systemContext.length(),
           estimatedTokens,
           12000L,
-          2800L);
+          2800L,
+          correlationId);
       return new AgentReplyResponse(
           "The request context is too large to process safely. Please shorten the prompt or split the request.",
           selectedDepartment,
           false);
     }
     log.info(
-      "Anthropic request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, routerConfidence={}, selectedTools={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}",
+      "Anthropic request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, routerConfidence={}, selectedTools={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}, correlationId={}",
       contextBuilder.getRulesVersion(),
       selectedSkill,
       selectedMode,
@@ -147,7 +153,8 @@ public class AgenticLoopService {
       contextBuilder.getLoadedLocations(),
       systemContext.length(),
       estimatedTokens,
-      hashContext(systemContext));
+      hashContext(systemContext),
+      correlationId);
 
     long requestInputTokens = 0L;
     long requestOutputTokens = 0L;
@@ -174,7 +181,7 @@ public class AgenticLoopService {
 
 //        MessageCreateParams.System.class.getMethods();
         // Choose tools based on router response; fallback to all tools when confidence is low
-        if (routerResponse.confidence() >= 0.75 && !routerResponse.tools().isEmpty()) {
+        if (confidencePolicy.shouldNarrowTools(routerResponse)) {
           toolRegistry.toApiTools(routerResponse.tools()).forEach(paramsBuilder::addTool);
         } else {
           toolRegistry.toApiTools().forEach(paramsBuilder::addTool);
@@ -273,6 +280,7 @@ public class AgenticLoopService {
    */
   public Flux<AgentStreamEvent> generateReplyStream(
       String prompt, String selectedDepartment, String requestedModel) {
+    String correlationId = UUID.randomUUID().toString();
     return Flux.<AgentStreamEvent>create(sink -> {
       String resolvedModel;
       try {
@@ -284,26 +292,27 @@ public class AgenticLoopService {
         return;
       }
 
-      log.info("Starting streaming agentic loop for department='{}', model='{}'",
-          selectedDepartment, resolvedModel);
+      log.info("Starting streaming agentic loop for department='{}', model='{}', correlationId={}",
+          selectedDepartment, resolvedModel, correlationId);
       log.debug("Prompt for streaming agentic loop: {}", prompt);
 
       List<MessageParam> messages = new ArrayList<>();
-      com.northstar.employee.tool.RouterResponse routerResponse = routerService.classify(prompt);
+      com.northstar.employee.tool.RouterResponse routerResponse = intentRouterService.classify(prompt);
       String selectedSkill = routerResponse.skills().isEmpty() ? "employee-search" : routerResponse.skills().get(0);
       String selectedMode = routerResponse.mode();
-      String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode);
+      String systemContext = contextBuilder.buildContext(prompt, selectedSkill, selectedMode, correlationId);
       long estimatedTokens = contextBuilder.estimateTokenCount(systemContext);
       if (contextBuilder.exceedsSafeLimit(systemContext)) {
         log.warn(
-            "Streaming context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}",
+            "Streaming context size exceeded safe limits before Anthropic call: rulesVersion={}, selectedSkill={}, selectedMode={}, contextLength={}, estimatedTokens={}, maxChars={}, maxTokens={}, correlationId={}",
             contextBuilder.getRulesVersion(),
             "employee-search",
             "execution",
             systemContext.length(),
             estimatedTokens,
             12000L,
-            2800L);
+            2800L,
+            correlationId);
         sink.next(AgentStreamEvent.error(
             0,
             "The request context is too large to process safely. Please shorten the prompt or split the request.",
@@ -312,14 +321,15 @@ public class AgenticLoopService {
         return;
       }
       log.info(
-          "Streaming request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}",
+          "Streaming request audit: rulesVersion={}, selectedSkill={}, selectedMode={}, loadedLocations={}, contextLength={}, estimatedTokens={}, contextFingerprint={}, correlationId={}",
           contextBuilder.getRulesVersion(),
           "employee-search",
           "execution",
           contextBuilder.getLoadedLocations(),
           systemContext.length(),
           estimatedTokens,
-          hashContext(systemContext));
+          hashContext(systemContext),
+          correlationId);
       messages.add(initialUserMessage(prompt, selectedDepartment));
 
       try {
@@ -332,7 +342,7 @@ public class AgenticLoopService {
               .messages(messages)
               .system(systemContext);
 
-          if (routerResponse.confidence() >= 0.75 && !routerResponse.tools().isEmpty()) {
+          if (confidencePolicy.shouldNarrowTools(routerResponse)) {
             toolRegistry.toApiTools(routerResponse.tools()).forEach(paramsBuilder::addTool);
           } else {
             toolRegistry.toApiTools().forEach(paramsBuilder::addTool);

@@ -1,0 +1,33 @@
+## Phase 0 Final Sanity Review
+
+### Must Fix Before Implementation
+
+**1. Path-resolution base change (Work Item 5) can silently invalidate Work Item 1's already-enabled flag.**
+Work Item 5 introduces `app.repo-root` as the new explicit base for path resolution, replacing the implicit `user.dir`-relative logic that `ContextLoader.resolvePath()` — and therefore `getOrgRules()` — currently uses. The recommended order runs Work Item 1's flag-enable step *before* Work Item 5. If `claude.org-rules.enabled=true` is live in production on the old resolution logic, and Work Item 5 later changes the resolution base, org-rules content can silently shift or disappear with no code change to `ContextLoader`'s org-rules method itself — the regression would appear to come from nowhere. **Fix:** either (a) bundle the `app.repo-root` introduction into Work Item 1 itself before the flag is enabled, or (b) explicitly hold Work Item 1's flag-enable step until *after* Work Item 5's path-base change is merged and verified, not the reverse. The plan currently allows both orders to happen concurrently since "code lands anytime" — this needs a hard ordering constraint, not just a preference.
+
+**2. `strict`-mode startup validation has no rollout-safety story for multi-instance deployments.**
+Work Item 5 correctly two-phases `warn-only` → `strict`, but nothing addresses what happens across a fleet when `strict` is eventually flipped: if a config issue exists, does every instance crash-loop simultaneously on the same deploy (full outage), or is there a canary/rolling-verification step first? Given this validator is explicitly designed to prevent startup, a botched `strict` flip is a self-inflicted outage vector with no described guardrail beyond the kill-switch (which requires a fix-forward redeploy, not an instant mitigation for a currently-crash-looping fleet). **Fix:** require the `strict` flip to go through a canary/single-instance verification step (or at minimum a documented rolling-deploy check) before fleet-wide enablement, and state this explicitly rather than leaving it to whoever performs the flip later.
+
+### Recommended Improvement
+
+**3. WARN-level logs from Work Items 1 and 5 aren't tied to any alerting path.**
+Both items add WARN logs (context-size rejections, validation failures) but the plan stops at "log it" — there's no requirement to wire these into existing monitoring/alerting, so a real regression could sit in logs unnoticed until someone greps for it. Recommend adding a lightweight requirement: these WARN logs use a distinguishable marker/tag so they can be picked up by whatever log-based alerting already exists, rather than assuming manual discovery.
+
+**4. Work Item 4's ADR doesn't require Phase 1 findings as an input before Phase 2 activation.**
+The ADR captures *why* the registries are quarantined today, but doesn't require that Phase 1's actual IntentRouter schema needs (mode/skill validation shape) be folded back into the ADR before Phase 2 decides how to activate them. Without that link, Phase 2 risks designing a registry interface independently of what Phase 1 actually needs, producing two incompatible designs. Recommend adding one line to the ADR's follow-up scope: "Phase 2 activation design must be informed by Phase 1's actual IntentRouter output contract, not re-derived from the quarantined classes alone."
+
+**5. Work Item 2's rollback via `git revert` doesn't mention the restart requirement.**
+Model resolution is bound at Spring context startup; a reverted config change won't take effect on already-running instances without a redeploy/restart. This is implied but not stated — worth making explicit so rollback isn't assumed to be instantaneous.
+
+**6. Validator (Work Item 5) may warn about paths for features that are currently disabled.**
+If `claude.org-rules.enabled=false` (Work Item 1's default), does the startup validator still check `orgRulesPath` and emit a WARN for a feature nobody's using yet? That's noise that could mask genuine warnings. Recommend the validator skip or clearly label checks for currently-disabled feature paths as informational, not actionable.
+
+### Future Enhancement
+
+**7. No "AgentRegistry" class exists in code today** — only `capability-registry.yml`/`catalog/agents.md` (documentation) and the unrelated `ModeRegistry`/`SkillRegistry` Java classes. Worth a terminology note in Phase 1 planning so "AgentRegistry" isn't assumed to be an existing wired component when Phase 1 actually designs it from scratch.
+
+**8. Audit-file accumulation (`logs/final-context-*.txt`)** used for Work Item 1's pre/post verification has no retention policy mentioned. Not a Phase 0 blocker, but worth a disk-usage check before this becomes a recurring verification pattern for future config changes too.
+
+---
+
+No item above invalidates the plan's structure, sequencing philosophy, or scope boundaries — items 1 and 2 are ordering/safety refinements within the existing design, not redesigns. Once Must-Fix items 1–2 are folded into the execution order and Work Item 5's rollout description, **Phase 0 is implementation ready.**

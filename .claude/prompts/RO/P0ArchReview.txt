@@ -1,0 +1,187 @@
+# Enterprise Architecture Review Board — Phase 0 Plan Critique
+
+Scope: critique of the five-item Phase 0 backlog (P0-1 getOrgRules fix, P0-2 model consolidation, P0-3 naming mismatch, P0-4 registry activation decision, P0-5 startup validation). Discovery findings and the backlog itself are treated as source of truth — no re-discovery performed.
+
+---
+
+## 1. Assumption Register
+
+| # | Assumption in the plan | Challenge | Severity | Recommendation |
+|---|---|---|---|---|
+| A1 | `getOrgRules()` and `getCompactGuardrail()` should converge on the same directory-walk pattern | The plan assumes these two layers are meant to stay conceptually distinct ("Organization Context" vs. "Runtime Guardrails") just with a shared *loading mechanism*. But no one has confirmed the two layers are supposed to carry different *content* — if `org-rules-path` and the guardrails path end up pointing at overlapping or identical directories, "fixing" the bug may just duplicate content the model already receives, not add new information | Medium | Before implementing, confirm with whoever owns `.claude/guardrails/` content whether org-rules and guardrails are intended to be disjoint file sets, not just disjoint code paths |
+| A2 | The router LLM call and the reply-generation LLM call *should* use the same model | Backlog treats "same model" as the default absent contrary input. But `RouterService` doing a small, cheap classification call is a textbook case for deliberately using a smaller/cheaper model (e.g. Haiku) than the main reply loop (Opus/Sonnet) — the current `CLAUDE_MODEL` env var divergence might be an intentional cost optimization that nobody documented, not an oversight | High | Do not default to "consolidate to one model" without checking git history/commit messages/original author intent for `RouterService`'s env var — this could reverse a deliberate cost decision |
+| A3 | `.claude/agents/*.agent.md` frontmatter `name:` is the correct source of truth for P0-3's renaming | Assumes the discovery-agent markdown files are more authoritative than `capability-registry.yml`/`catalog/agents.md`. Equally plausible: the catalog/registry files reflect a newer intended naming convention (`*-agent` suffix) that the `.agent.md` files haven't been updated to match yet — i.e., the mismatch direction could be backwards | Medium | Verify which file was edited most recently / which convention appears in any newer or in-flight design doc before picking a rename direction |
+| A4 | "Retire `ModeRegistry`/`SkillRegistry`" is lower-risk than "activate" | Assumes deletion has "no rollback needed... classes were never live." This ignores that deleting code destroys design intent and prior engineering effort that a teammate may resume from a branch not visible to this discovery pass | High | Do not delete without an explicit search across *all* branches (not just the checked-out one) and a time-boxed announcement/grace period, not just a single grep on `main`/`dev` |
+| A5 | Startup validation should be "fail-fast/throw" for missing `ANTHROPIC_API_KEY` | Assumes every deployment profile requires a live Anthropic key at boot. Local dev, unit-test CI runs, or a future non-AI health-check-only container profile might legitimately boot without it | Medium | Validation must be profile-aware from day one, not retrofitted after a dev-environment outage |
+| A6 | Phase 0 items are independent enough to parallelize except the noted P0-2/P0-4 → P0-5 dependency | Assumes no hidden coupling between P0-1 (context assembly) and P0-4 (registry activation) — but if "activate" is chosen for P0-4, the skill-body injection work will *also* touch `ContextBuilder`, the exact class P0-1 is modifying. Two people editing `ContextBuilder` in the same sprint without explicit sequencing is a merge-conflict/regression risk not currently flagged | Medium | Add an explicit sequencing note: P0-1 must land and be verified before any P0-4 "activate" implementation touches `ContextBuilder`, even though Phase 0 itself only requires the *decision*, not the wiring |
+
+---
+
+## 2. Risks Register
+
+Each entry: Severity / Impact / Recommendation / Alternative.
+
+### R1 — Model consolidation may reverse an intentional cost/latency optimization
+- **Severity:** High
+- **Impact:** If `RouterService`'s independent model selection was deliberate (cheap router model + expensive reply model), forcing both onto `claude.model` silently increases per-request cost and latency across 100% of traffic, with no functional bug being fixed — this is a regression dressed as a fix.
+- **Recommendation:** Before implementing P0-2, explicitly ask/confirm intent. If no one recalls, default to preserving *optionality* (two configurable properties, `claude.model` and `claude.router-model` defaulting to the same value) rather than collapsing to one property — this is consolidation of *configuration source*, not necessarily of *value*.
+- **Alternative approach:** Keep two properties under one config object (`ClaudeProperties.model`, `ClaudeProperties.routerModel`), both Spring-managed, both defaulting to the same string if `routerModel` unset. This closes the "uncoordinated, env-var-only" gap the discovery actually flagged (lack of a single *config mechanism*) without forcing behavioral identity.
+
+### R2 — Deleting `ModeRegistry`/`SkillRegistry`/`ResearchContext` destroys unrecoverable design intent
+- **Severity:** High
+- **Impact:** These classes encode parsing logic and structural assumptions (frontmatter schema, `TOOL_TO_SKILLS` mapping) that took engineering time to write. Discovery couldn't determine *why* they were built or abandoned. Deleting without understanding intent risks Phase 2 re-deriving the same design from scratch, or worse, missing a subtlety the original author already solved.
+- **Recommendation:** Do not delete in Phase 0. Instead, mark deprecated (`@Deprecated` + Javadoc pointing to this decision), leave in place, and make the actual deletion a Phase 2 cleanup task once the new registry design is confirmed to supersede them. This converts an irreversible action into a reversible one at negligible cost.
+- **Alternative approach:** Quarantine instead of delete — move to a clearly-labeled `legacy/` or `unused/` package with a README explaining status, rather than either fully activating or removing. Zero runtime risk (still not wired), zero information loss, and it directly answers "why does this exist" for the next reader without requiring git archaeology.
+
+### R3 — `getOrgRules()` fix changes system-prompt content for 100% of production traffic with no staged rollout
+- **Severity:** High
+- **Impact:** This is framed as a "bug fix" but is functionally a behavior change to every model call. If the newly-included org-rules content interacts badly with existing guardrail text (contradictory instructions, redundant content pushing past `MAX_CONTEXT_CHARS`, or subtly shifting response tone/length), it ships to all users simultaneously with no canary.
+- **Recommendation:** Treat as a behavior-change release, not a bug-fix release — require a before/after comparison of assembled system prompts (via the existing `logs/final-context-*.txt` audit mechanism) across a representative prompt sample before merging to main, and consider a feature flag to toggle the fix independently of deployment.
+- **Alternative approach:** Ship behind a config flag (`claude.org-rules.enabled`) defaulting false initially, enable in a lower environment first, observe context-size and response-quality metrics, then flip default to true — reuses the existing per-request audit-file mechanism as the observability tool rather than building new tooling.
+
+### R4 — Startup validation's fail-fast design has no documented rollback/kill-switch
+- **Severity:** Medium
+- **Impact:** The backlog's own rollback plan for P0-5 says "if too strict... config toggle... if no toggle was built, revert commit" — i.e., the mitigation is conditional on a design choice not yet made. A hard-fail validator with no toggle, shipped to production, could take the entire service down on a config drift that used to be a soft/silent failure (e.g., previously the app "worked" with an empty `getOrgRules()` — under new validation it might not even start).
+- **Recommendation:** Make the enable/disable toggle a mandatory part of P0-5's scope, not an optional afterthought — this should be non-negotiable given it directly gates service availability.
+- **Alternative approach:** Two-phase rollout for the validator itself: ship as WARN-only (log but don't block startup) for one release cycle, observe logs in production for false positives, then flip to hard-fail in a follow-up release once confidence is established.
+
+### R5 — Path-resolution validation (P0-5) inherits the same `user.dir`-relative fragility it's meant to catch
+- **Severity:** Medium
+- **Impact:** Discovery flagged `ContextLoader.resolvePath()` as resolving relative to `System.getProperty("user.dir")`, which varies by how the process is launched (IDE, CI, container). A startup validator built on the same resolution logic will pass in whichever environment it was tested in and potentially fail identically in production if the working directory differs — the validator would "catch" a real problem but by then it's already a production outage, and worse, might pass in staging and fail in prod if their working directories differ, giving false confidence.
+- **Recommendation:** Fix the underlying path-resolution strategy (resolve against a well-known absolute base, e.g. an injected `app.home` property or classpath-relative resolution) as a prerequisite to trusting P0-5's path checks, not just add validation on top of the fragile mechanism.
+- **Alternative approach:** Scope a small, explicit sub-task inside P0-5 (or ahead of it) to make `ContextLoader`'s path resolution deployment-topology-independent — e.g. resolving relative to a Spring `@Value("${app.repo-root}")` set explicitly per environment, rather than implicit `user.dir`.
+
+### R6 — P0-3's naming fix has no protection against recurrence
+- **Severity:** Low
+- **Impact:** The backlog itself notes this — a future contributor could reintroduce the `-agent` suffix "out of habit." A one-time fix with no structural guard is a recurring-defect risk, not a resolved one.
+- **Recommendation:** Pair the fix with the automated consistency check already suggested as a "candidate" for P0-5 — make it a hard requirement of P0-3's definition of done, not an optional handoff.
+- **Alternative approach:** A lightweight CI lint step (even a shell script in a pre-commit hook or CI job, no new library) that diffs agent frontmatter names against catalog/registry keys on every PR touching `.claude/` — cheap, reusable, and catches this class of drift generically (also catches the `catalog/skills.md` staleness issue from the same discovery pass).
+
+### R7 — No item in Phase 0 addresses the raw-exception-message leak found in the same discovery pass
+- **Severity:** Medium
+- **Impact:** The original discovery report flagged `GlobalExceptionHandler` and `AgenticLoopService`'s catch blocks returning raw exception text to clients as a privacy/security concern, and recommended it explicitly ("Sanitize exception messages... becomes more important, not less, once orchestration is deterministic"). Phase 0's five goals (as scoped by the user) don't include this — but Phase 0 is described as "stabilize before migrating," and this is a live security gap, not a routing concern.
+- **Recommendation:** Flag to the requester as an explicit scope gap — either fold into Phase 0 as a sixth item, or get explicit sign-off that it's deliberately deferred to a later phase, so it isn't silently dropped.
+- **Alternative approach:** If truly out of scope for this Phase 0 iteration, at minimum log it as a tracked follow-up ticket now, referencing the discovery evidence, so it doesn't require re-discovery later.
+
+### R8 — Bundling the `catalog/skills.md` staleness cleanup into P0-3 conflates two different failure modes
+- **Severity:** Low
+- **Impact:** P0-3 mixes "naming key mismatch" (a correctness bug, silent lookup failure) with "stale catalog entries" (a completeness/currency bug, missing information) under one backlog item. These have different owners potentially (whoever maintains the catalog vs. whoever names agents) and different urgency profiles.
+- **Recommendation:** Split into two trackable sub-tasks under the same epic rather than one item, so partial completion is visible (e.g., naming fixed but catalog still stale would otherwise look "done").
+- **Alternative approach:** Keep as one PR if the same person does both (low overhead), but track as two checklist items in the ticket so completion is independently verifiable.
+
+### R9 — No observability plan for *detecting recurrence* of the four bugs being fixed
+- **Severity:** Medium
+- **Impact:** All of P0-1 through P0-4 fix currently-silent failure modes (empty context layer, divergent models, mismatched names, dead registries). The backlog's test strategies cover *initial* correctness but not *ongoing* detection — e.g., nothing monitors in production whether `getOrgRules()` output is ever empty again after a future config change, or whether the two model properties drift apart again after someone adds a new one.
+- **Recommendation:** Each fix should emit a metric or structured log line at the point of potential regression (e.g., log `orgRules.length == 0` at WARN on every request, not just at the one-time bug discovery), so Phase 0's fixes are self-monitoring rather than one-time corrections that could silently regress again.
+- **Alternative approach:** Centralize this as a lightweight "config health" log line emitted once at startup (reusing P0-5's validator) plus a periodic (not per-request, to avoid log spam) re-check — cheaper than per-request instrumentation and still catches drift introduced by a later deploy.
+
+### R10 — Governance: no audit trail for the decision in P0-4
+- **Severity:** Low
+- **Impact:** P0-4 is explicitly a "team decision, not an engineering task," but the backlog doesn't specify *where* that decision gets recorded durably (an ADR, a wiki page, a comment in code). Without a durable record, the same "why does this dead code exist" question resurfaces in a future audit — exactly the situation this Phase 0 work is currently untangling from the *previous* round of undocumented decisions (e.g., why `RouterService`'s env var exists, why `ModeRegistry` was abandoned).
+- **Recommendation:** Require the decision to be written as a lightweight ADR (Architecture Decision Record) checked into the repo (e.g. `docs/adr/0001-mode-skill-registry-activation.md`), not just "a section in the architecture report" which may not be discoverable later.
+- **Alternative approach:** If the team doesn't have an ADR process, at minimum require the decision to be captured as a comment directly on the `ModeRegistry`/`SkillRegistry` class Javadoc (as the backlog already suggests) *and* cross-linked from `.claude/CLAUDE.md`'s canonical structure section, so it's discoverable from both the code and the documentation entry points.
+
+---
+
+## 3. Dependency Map (critique of the backlog's own sequencing claims)
+
+```
+P0-1 (getOrgRules fix)
+  touches: ContextLoader, ContextBuilder
+  hidden coupling → P0-4 "activate" branch also touches ContextBuilder (skill-body injection)
+       ⚠ NOT flagged as a sequencing risk in the original backlog — only "activate" work was deferred
+         to Phase 2, but if P0-4's *decision* leans toward "activate," the ContextBuilder contention
+         should be called out now, not discovered mid-Phase-2.
+
+P0-2 (model consolidation)
+  touches: RouterService, ClaudeProperties, AgenticLoopService
+  hidden coupling → depends on an UNSTATED business/product decision (router model = reply model?)
+       ⚠ Original backlog treats this as an engineering consolidation; it is actually a decision
+         task disguised as one, same category as P0-4. Should have the same "decide + document"
+         framing, not be scoped straight to implementation.
+
+P0-3 (naming mismatch)
+  touches: capability-registry.yml, catalog/agents.md, catalog/skills.md
+  dependency → NONE today (confirmed zero code consumers), but becomes a HARD PREREQUISITE
+               for any Phase 1/2 work that keys a registry lookup off these files.
+       ✅ Correctly identified as low-risk/no-blast-radius in the original backlog.
+       ⚠ Missing: this item should explicitly gate Phase 1 kickoff (a router extended to
+         primaryAgent/secondaryAgents in Phase 1 will use these very names) — the backlog
+         mentions this only as "becomes load-bearing once Phase 1-2 wire a loader," but doesn't
+         mark it as a hard gate/blocker on the Phase 1 start date.
+
+P0-4 (registry decision)
+  touches: ModeRegistry, SkillRegistry, ResearchContext (decision only, no code change if Phase 0 scoped correctly)
+  dependency → gates Phase 1's mode/skill-name validation design (correctly identified)
+  dependency → gates P0-5's registry-existence validation rules (correctly identified)
+  hidden coupling → if resolved as "activate," collides with P0-1 on ContextBuilder (see above)
+
+P0-5 (startup validation)
+  touches: new validator component, ClaudeProperties, ContextLoader
+  dependency → correctly scoped LAST, consuming outputs of P0-1/P0-2/P0-4
+  hidden coupling → inherits ContextLoader's user.dir path-resolution fragility (R5) — this is
+                     a dependency ON A KNOWN DEFECT, not just on the other tickets' outputs.
+       ⚠ Original backlog's dependency graph for P0-5 lists P0-1/P0-2/P0-4 as inputs but does not
+         surface that P0-5 is also implicitly dependent on fixing (or at least documenting) the
+         path-resolution mechanism itself — a transitive dependency that was missed.
+```
+
+**Net finding on sequencing:** the stated order (P0-1/P0-2/P0-3/P0-4 in any order, P0-5 last) is directionally correct but incomplete — it's missing two things: (a) an explicit gate marking P0-3 as a hard prerequisite for Phase 1 kickoff, not just Phase 0-internal sequencing, and (b) recognition that P0-2 and P0-4 are not pure engineering tasks but decision tasks with the same "needs a documented answer before implementation" shape — they should be resequenced to run their *decision* sub-step in parallel with P0-1/P0-3 (cheap, no code yet) and gate their *implementation* sub-step behind decision sign-off, rather than being scheduled as single undifferentiated tickets.
+
+---
+
+## 4. Reuse Opportunities (Objective 9)
+
+| Opportunity | Instead of | Rationale |
+|---|---|---|
+| Reuse `getCompactGuardrail()`'s directory-walk pattern for `getOrgRules()` | Writing new directory-handling logic in `getOrgRules()` | Already correctly identified in the P0-1 backlog item — flagging here as a confirmed good call, not a gap |
+| Reuse the existing per-request context audit file (`logs/final-context-*.txt`) as the before/after comparison tool for R3's staged rollout | Building new tooling/dashboards to validate the P0-1 fix's prompt-content impact | The audit mechanism already exists and already captures exactly the artifact needed to verify this fix's blast radius — no new component required |
+| Reuse Spring's standard environment-variable-to-property relaxed binding (`CLAUDE_MODEL` env var can populate `claude.model` automatically) instead of a bespoke `System.getenv()` call | P0-2's proposed removal of the `CLAUDE_MODEL` read | If backward compatibility with the env var matters (R1), Spring already supports this without any custom code — `System.getenv("CLAUDE_MODEL")` can simply be deleted in favor of standard property binding, which honors an env var of the same relaxed name automatically |
+| Reuse `ModeRegistry`/`SkillRegistry`'s existing parsing logic as a *reference implementation* even if quarantined, rather than writing Phase 2's loader from scratch | Treating "retire" as equivalent to "start from zero" | Even deprecated, the parsing logic (frontmatter extraction, `TOOL_TO_SKILLS` mapping shape) is a working example of the exact problem Phase 2 needs to solve — quarantining (R2's alternative) preserves this reuse value that outright deletion destroys |
+| Reuse the discovery report's own evidence-citation format for P0-4's decision document | Inventing a new ADR template | Consistency with what the team has already produced in this engagement reduces friction and keeps the audit trail in one voice |
+
+---
+
+## 5. Backward Compatibility Concerns
+
+- **P0-2**: Removing `CLAUDE_MODEL` env var support is a breaking change for any external deployment/CI script that sets it expecting an effect — no deprecation window is proposed. Recommend a minimum one-release deprecation (log a WARN if the env var is set but no longer has effect) before full removal.
+- **P0-3**: Renaming keys in `capability-registry.yml`/`catalog/agents.md` is compatible with today's reality (zero consumers) but **not** forward-compatible-by-default with any external tooling not visible to this repo's discovery — flagged in the Risks Register (governance note, not re-repeated here) but worth restating as a BC concern specifically: this is a "safe now, unverifiable for all time" risk.
+- **P0-1**: Changing system-prompt assembly output is technically backward-*incompatible* with any downstream consumer that has implicitly adapted to the current (broken/empty) behavior — e.g., if a test snapshot or manual QA baseline was built against the current empty-org-rules output, this fix invalidates that baseline. Not called out in the original plan's test strategy.
+- **P0-4**: If "retire" is chosen, any *hypothetical* future code path added by another team assuming `ModeRegistry`/`SkillRegistry` are available (since they compile and look complete) would break. Low likelihood but zero current tooling would catch this ahead of time (no deprecation warning was proposed for classes about to be deleted).
+
+---
+
+## 6. Operational & Scaling Concerns
+
+- **P0-5's fail-fast validator**, if it blocks startup on `ANTHROPIC_API_KEY` absence, changes the failure mode of deployments from "degrades at request time" to "never comes up" — in a rolling-deployment/blue-green setup, this is actually *safer* (bad config never receives traffic) but requires the deployment pipeline's health-check timeout/retry behavior to be re-verified — a fast-failing pod that crash-loops looks different to an orchestrator (e.g. Kubernetes) than a slow-starting one, and alerting thresholds tuned for the old behavior may misfire or stay silent under the new one.
+- **No item addresses concurrent-instance consistency**: if this service runs as multiple replicas, P0-1's fix and P0-2's consolidation both change what each replica computes independently at request time (system prompt, model choice) — nothing in the plan checks whether replicas could diverge if config is reloaded non-atomically (e.g., a rolling deploy with mixed old/new code briefly serving traffic). Likely low risk given Spring's typical immutable-config-at-boot behavior, but not explicitly verified — flagged as Needs Verification for the implementation phase.
+- **Startup validation adds boot-time latency** (filesystem checks, possibly a live API-key sanity check if implemented that way) — in an autoscaling scenario with frequent cold starts, this could measurably affect scale-up responsiveness. Should be measured, not assumed negligible.
+
+---
+
+## 7. Observability Gaps (beyond R9 above)
+
+- No item proposes a metric/dashboard for "router model vs. reply model" divergence *during* the P0-2 transition period — if the fix is rolled out gradually (per R1's recommendation to preserve optionality), there's currently no way to observe in production which model each request path actually used.
+- No log correlation ID strategy is mentioned linking a single user request across `RouterService`'s LLM call and `AgenticLoopService`'s LLM call(s) — this matters for debugging P0-1/P0-2 regressions post-deploy but isn't part of any Phase 0 item. Worth flagging as a near-term follow-up even if out of strict scope.
+
+---
+
+## 8. Governance & Auditability Gaps (beyond R10 above)
+
+- The plan does not specify who has sign-off authority for P0-2 and P0-4's decision components (Objective: "decide and document activation strategy" — decide *by whom*?). Without a named decision-maker or review gate, these risk becoming the engineer's unilateral call, undermining the "team decision" framing the original backlog itself used for P0-4.
+- No explicit link is drawn between this Phase 0 work and the prior audits (`architecture-design-review.md`, `ar-design-review-2.md`) that discovery found to be partially outdated — recommend this Phase 0 work explicitly supersede/update those audit documents on completion, rather than leaving three generations of audit docs (two stale, one current) for the next reader to reconcile.
+
+---
+
+## 9. Migration Readiness Assessment
+
+| Dimension | Status | Rationale |
+|---|---|---|
+| **Scope clarity** | Ready, with caveats | Five items are well-bounded, but P0-2 and P0-4 are decision tasks masquerading as engineering tasks (see Dependency Map) — reclassify before sprint planning to avoid underestimating effort/timeline. |
+| **Sequencing** | Mostly ready | Directionally correct (P0-5 last), but missing an explicit Phase-1 gate on P0-3 and an unflagged ContextBuilder contention risk between P0-1 and a "P0-4 activate" outcome. Needs a one-line update to the dependency graph, not a rework. |
+| **Reversibility** | Not ready | P0-4's default recommendation ("retire") is irreversible as currently scoped (R2, High). Must be revised to a quarantine/deprecate approach before this plan is safe to execute as written. |
+| **Backward compatibility** | Not ready | P0-2's env var removal has no deprecation path (BC concern above); must be added before implementation. |
+| **Operational safety** | Not ready | P0-5's fail-fast design has no confirmed toggle/kill-switch and no profile-awareness (R4, A5) — both must be resolved in the ticket, not left as "if needed" language. |
+| **Governance** | Not ready | No named decision-maker for P0-2/P0-4, no ADR requirement, no plan to reconcile/supersede stale prior audits (R10, governance gap). |
+| **Observability** | Partially ready | Existing audit-file mechanism is genuinely reusable for R3's staged rollout (a real strength), but no regression-detection instrumentation (R9) or cross-call correlation exists yet — acceptable to defer, but should be explicitly logged as a tracked gap, not silently dropped. |
+| **Overall verdict** | **Conditionally ready** — approve for planning, not for immediate execution. The five items are the right things to fix, but three specific revisions are required before implementation begins: (1) reframe P0-2 and P0-4 as decision-gated tasks with a named approver, (2) change P0-4's default from delete to quarantine/deprecate, (3) make P0-5's toggle and profile-awareness mandatory rather than conditional. None of these invalidate the plan's substance — they change *how* it should be executed, not *what* it fixes. |

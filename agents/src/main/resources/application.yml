@@ -55,6 +55,14 @@ claude:
     # Do not flip to strict fleet-wide without a canary/rolling verification pass first
     # (sanity review Must-Fix #2).
     mode: warn-only
+  router:
+    # Phase 1 IntentRouterService config. All values below are the defaults baked into
+    # ClaudeProperties.Router; left commented out, behavior is unchanged from before Phase 1.
+    # prompt-path: "../.claude/prompts/intent-router-system.txt"
+    # agents-path: "../.claude/agents"
+    # modes-path: "../.claude/modes"
+    # skills-path: "../.claude/skills"
+    # confidence-threshold: 0.75  # exact value previously hardcoded in AgenticLoopService
 
 app:
   # Explicit path base for resolving relative claude.*-path values, replacing the previous

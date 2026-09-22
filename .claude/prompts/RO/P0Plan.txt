@@ -1,0 +1,207 @@
+# Phase 0 Implementation Backlog — Stabilization Prerequisites
+
+Five independent backlog items. Sequencing note: none of these block each other functionally, but P0-4 (registry activation decision) should be decided before P0-5 (startup validation) is scoped, since validation rules depend on whether registries are wired or deleted.
+
+---
+
+## P0-1: Fix `getOrgRules()` directory-read bug
+
+**Problem (from discovery):** `application.yml`'s `claude.org-rules-path` now points at a directory (`../.claude/guardrails`), but `ContextLoader.getOrgRules()` calls the generic `load()`/`loadFromFileSystem()` path which does `Files.readString()` directly. This throws `IOException: Is a directory`, is swallowed, and `getOrgRules()` silently returns `""`. The "Organization Context" layer in the system prompt is a silent no-op.
+
+**Impacted files**
+- [ContextLoader.java](agents/src/main/java/com/northstar/employee/config/ContextLoader.java) — `getOrgRules()`, `load()`/`loadFromFileSystem()`, `resolvePath()`
+- [ContextBuilder.java](agents/src/main/java/com/northstar/employee/config/ContextBuilder.java) — consumer of `getOrgRules()` output (line ~42-43)
+- [application.yml](agents/src/main/resources/application.yml) — `claude.org-rules-path` value (possible target of fix instead of/alongside code)
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — default fallback value for `orgRulesPath` (currently a single-file default that conflicts with the directory value in `application.yml`)
+
+**Dependency graph**
+```
+application.yml (org-rules-path)
+   → ClaudeProperties.orgRulesPath()
+        → ContextLoader.getOrgRules()
+             → ContextBuilder.buildContext()  [system prompt assembly]
+                  → AgenticLoopService.generateReply() / generateReplyStream()
+```
+No upstream dependency on other Phase 0 items. `ContextLoader` is also touched by P0-4 (if `ModeRegistry`/`SkillRegistry` are wired, they may reuse the same directory-walk pattern) — sequence P0-1 before P0-4's implementation, not before its decision.
+
+**Implementation approach**
+- Decide the intended semantics first: is `getOrgRules()` supposed to read a *directory* of org-rule files (like `getCompactGuardrail()` already does via `Files.walk`) or a *single file*? The `ClaudeProperties` default (`../.claude/guardrails/data-access.md`, a single file) and the `application.yml` override (`../.claude/guardrails`, a directory) currently disagree on this — that inconsistency is the root cause, not just the missing directory check.
+- Preferred fix: make `getOrgRules()` directory-aware — detect whether the resolved path is a directory or a file (`Files.isDirectory()`) and branch, mirroring the existing pattern already proven in `getCompactGuardrail()`. This avoids introducing a second, divergent loading convention.
+- Align `ClaudeProperties`'s hardcoded default with whatever `application.yml` now says (directory), so the fallback and the configured value use the same semantics if `application.yml` is ever absent.
+- Upgrade the swallowed `IOException` from silent/log-only to at least a WARN with the resolved path included, so a future regression here is observable instead of silent.
+
+**Risks**
+- If `getOrgRules()` and `getCompactGuardrail()` end up reading the *same* directory (`.claude/guardrails`) for two different context layers, the system prompt could get duplicated guardrail content — check `ContextBuilder`'s existing line-dedup step (mentioned in discovery) actually catches this, or scope the two layers to genuinely distinct paths.
+- Fixing this changes the system prompt content sent to the model for every request — behavior change, not just a bug fix. Downstream prompt-injection/response-format guardrail text will now actually reach the model where it didn't before; response quality/length may shift and should be spot-checked, not just unit-tested.
+- `MAX_CONTEXT_CHARS`/token-budget guard (`ContextBuilder`) may now trip more often since a previously-empty layer starts contributing real content — verify `exceedsSafeLimit()` behavior doesn't start rejecting requests that previously succeeded.
+
+**Test strategy**
+- Unit test `ContextLoader.getOrgRules()` against a temp directory fixture (multiple files) and a temp single-file fixture — assert non-empty, correctly concatenated content in both cases (covers whichever semantics is chosen).
+- Regression test: point at a genuinely missing path — assert it still degrades gracefully (empty string + WARN log), not an exception bubbling up.
+- Integration test on `ContextBuilder.buildContext()`: assert the "Organization Context" section of the assembled system prompt is non-empty when `.claude/guardrails` contains files.
+- Manual smoke test: hit `/api/organization/generate-reply` and inspect the per-request audit file (`logs/final-context-*.txt`) to confirm the org-rules section now has content.
+
+**Rollback plan**
+- Single-method change (`ContextLoader.getOrgRules()`) plus one property alignment — revert via `git revert` of the commit; no data migration, no state to unwind. If the fix causes unexpected system-prompt bloat in production, reverting restores the prior (empty-but-safe) behavior immediately.
+
+---
+
+## P0-2: Consolidate model configuration
+
+**Problem (from discovery):** Two independent, uncoordinated model-selection mechanisms exist for the same logical request: `AgenticLoopService` uses `@Value("${claude.model}")` (Spring-bound from `application.yml`), while `RouterService` reads `System.getenv("CLAUDE_MODEL")` directly, defaulting to `"claude-opus-5"` if unset. These can silently diverge across environments.
+
+**Impacted files**
+- [RouterService.java](agents/src/main/java/com/northstar/employee/service/RouterService.java) — remove `System.getenv("CLAUDE_MODEL")` branch (line ~31)
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — single source of truth for model config; may need a distinct `routerModel` field if router and reply-loop are intentionally allowed different models
+- [AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java) — existing `@Value("${claude.model}")`/`@Value("${claude.models}")` usage, `resolveModel()` (line ~383-392)
+- [application.yml](agents/src/main/resources/application.yml) — `claude.model`, `claude.models` block (lines ~33-42)
+
+**Dependency graph**
+```
+application.yml (claude.model / claude.models)
+   → ClaudeProperties  ←──────────────┐
+        → AgenticLoopService (@Value) │
+        → RouterService (new: inject ClaudeProperties instead of System.getenv)
+```
+Independent of P0-1. Loosely coupled to P0-5 (startup validation) — once there's a single source, startup validation should assert it's non-empty/valid, so scope P0-2's target shape before finalizing P0-5's checks.
+
+**Implementation approach**
+- First decision (needs a call, not just code): should the router LLM call and the reply-generation loop use the *same* model, or is a cheaper/faster model for routing intentional? Discovery found no documented rationale for the split — treat as an open question to confirm, defaulting to "same model, one property" unless there's a stated cost/latency reason to keep them distinct.
+- If same model: delete the `CLAUDE_MODEL` env var read in `RouterService`; inject `ClaudeProperties` (or the same `@Value("${claude.model}")`) instead, matching `AgenticLoopService`'s existing pattern.
+- If intentionally distinct: add an explicit `claude.router-model` key to `ClaudeProperties`/`application.yml` (defaulting to `claude.model` if unset) so the split is a documented, single-sourced config choice rather than an undocumented env-var fallback.
+- Separately verify (flagged "Needs Verification" in discovery) whether `@Value("${claude.models}") String modelsCsv` actually resolves the YAML list `claude.models` correctly via Spring's relaxed binding, or silently binds empty — this affects `resolveModel()`'s allowlist check on the streaming endpoint and must be confirmed before calling model config "consolidated."
+
+**Risks**
+- Removing the `CLAUDE_MODEL` env var is a breaking change for any deployment that currently relies on it to override the router's model independently of `application.yml` — check deployment configs/CI before removing (Needs Verification, outside repo visibility).
+- If `claude.models` binding is currently broken (empty list), consolidating onto it as the single source could make `resolveModel()` reject *all* explicit model overrides on the streaming endpoint — this must be verified and fixed as part of this task, not assumed to already work.
+
+**Test strategy**
+- Unit test: `RouterService` constructed with a mocked/injected `ClaudeProperties` — assert it uses `claude.model` (or `claude.router-model` if the split is kept), with no `System.getenv` call at all (verify via removing the env var from the test environment and confirming behavior is unaffected).
+- Unit test: `AgenticLoopService.resolveModel()` against the real `claude.models` YAML binding — assert the allowlist actually contains all four documented models (`claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`, `claude-haiku-4-5-20251001`), closing the "Needs Verification" gap.
+- Integration test: boot the Spring context with `application.yml` as-is and assert both `RouterService` and `AgenticLoopService` resolve to the same model value (if same-model design) or to the documented distinct values (if split design).
+
+**Rollback plan**
+- Config + constructor-injection change, no schema/data migration. Revert commit restores `System.getenv("CLAUDE_MODEL")` behavior. If the env var removal breaks a deployment that depended on it, the safest interim mitigation is re-adding the env var as an *explicit* `application.yml` property override (`CLAUDE_MODEL` env can still populate `claude.model` via Spring's standard env-variable relaxed binding) rather than reverting the whole consolidation.
+
+---
+
+## P0-3: Resolve registry naming mismatch
+
+**Problem (from discovery):** `capability-registry.yml` and `.claude/catalog/agents.md` key agents with a `-agent` suffix (`security-agent`, `skill-agent`, `tool-agent`, `synthesiser-agent`), which does not match the real `name:` field in each agent's own frontmatter (`security`, `skill`, `tool`, `synthesiser`). Any router or registry lookup keyed on the catalog/capability-registry names will silently fail to match the real agent identifiers.
+
+**Impacted files**
+- [.claude/capability-registry.yml](.claude/capability-registry.yml) — `agent_capabilities` entries using `*-agent` naming
+- [.claude/catalog/agents.md](.claude/catalog/agents.md) — same mismatch
+- `.claude/agents/*.agent.md` (12 files) — the authoritative `name:` frontmatter field these should match
+- [.claude/catalog/skills.md](.claude/catalog/skills.md) — separately flagged as stale (lists deleted `reporting`/`review`, missing `code-review`/`governance`/`synthesiser`) — bundle this cleanup into the same task since both are catalog-accuracy fixes, but track as a distinct verification step
+
+**Dependency graph**
+```
+.claude/agents/*.agent.md (name: frontmatter)  ← authoritative source
+        ↑ (must match)
+.claude/catalog/agents.md (entry keys)
+.claude/capability-registry.yml (agent_capabilities keys)
+```
+No code dependency today (discovery confirmed zero Java loaders read `capability-registry.yml` or `catalog/*.md`) — this is a pure documentation/config-consistency fix with **no runtime blast radius today**. It becomes load-bearing only once P0-4/Phase 1-2 wire a registry loader against these files — fix it now while it's cheap and before anything depends on the wrong keys.
+
+**Implementation approach**
+- Treat `.claude/agents/*.agent.md` frontmatter `name:` as the single source of truth (it's the file the Claude Code harness actually loads to define each agent).
+- Rename every `*-agent` key in `capability-registry.yml`'s `agent_capabilities` block and `catalog/agents.md`'s entries to drop the suffix, matching the real names exactly (`security`, `skill`, `tool`, `synthesiser`, etc.).
+- While in `catalog/skills.md`: remove the two stale entries (`reporting`, `review` — `review` was split into `architecture-review`/`code-review`), add the three missing entries (`code-review`, `governance`, `synthesiser`).
+- No code changes required for this task in isolation — it's a documentation/YAML consistency pass. Do not add a Java loader here; that's explicitly scoped to Phase 1-2, not Phase 0.
+
+**Risks**
+- Low technical risk (no live code path reads these files today, per discovery). The main risk is process: if this is done casually without a follow-up grep, a future contributor could reintroduce the `-agent` suffix out of habit when adding a new agent — worth a one-line note in `.claude/AGENTS.md` or the catalog files themselves stating "keys must match `.agent.md` frontmatter `name:` exactly."
+- If any *external* tooling (not found in this repo, e.g. a CI script or another service) parses `capability-registry.yml` expecting the `-agent` suffix, renaming would break it silently — Needs Verification outside repo scope; low likelihood given the grep found zero in-repo consumers.
+
+**Test strategy**
+- Not unit-testable in the traditional sense (no code consumes these files yet). Verification is a structural diff/lint check: write a small script or manual grep confirming every key in `capability-registry.yml`'s `agent_capabilities` and every entry name in `catalog/agents.md` has an exact 1:1 match against the set of `name:` values across `.claude/agents/*.agent.md`.
+- Add this consistency check as a candidate for the P0-5 startup-validation task if a registry loader is being built in the same cycle (natural handoff point), otherwise leave as a one-time manual verification for Phase 0.
+
+**Rollback plan**
+- Pure text/YAML edits with no code or runtime coupling — trivial `git revert`. Zero operational risk since nothing currently reads these files.
+
+---
+
+## P0-4: Decide and document `ModeRegistry`/`SkillRegistry` activation strategy
+
+**Problem (from discovery):** Both classes contain real, working frontmatter-parsing logic (`.claude/modes/*.md`, `.claude/skills/*.md`) but are not Spring beans and have zero call sites anywhere in the codebase — confirmed dead code, not part of the live request path. This is a decision task, not just a code task: building Phase 1-3 on top of these without first resolving their status risks inheriting whatever defects they carry (untested code paths) into the new orchestrator.
+
+**Impacted files**
+- [ModeRegistry.java](agents/src/main/java/com/northstar/employee/tool/ModeRegistry.java) — candidate for `@Component` annotation + wiring, or deletion
+- [SkillRegistry.java](agents/src/main/java/com/northstar/employee/tool/SkillRegistry.java) — same, includes the hardcoded `TOOL_TO_SKILLS` static map worth re-examining regardless of outcome
+- [ModeDefinition.java](agents/src/main/java/com/northstar/employee/model/ModeDefinition.java), [SkillDefinition.java](agents/src/main/java/com/northstar/employee/model/SkillDefinition.java) — value types these registries produce; only relevant if activating
+- [ResearchContext.java](agents/src/main/java/com/northstar/employee/model/ResearchContext.java) — same "unwired, no producer/consumer" pattern, bundle the same decision (activate vs. delete) since it's the same class of issue
+- [AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java) — would be the call site if activating (currently only stamps `selectedSkill`/`selectedMode` as string labels, never loads their definitions)
+- No new files for the *decision*; new files only follow if "activate" is chosen (out of Phase 0 scope — Phase 0 is decide + document, not build)
+
+**Dependency graph**
+```
+DECISION (this task, Phase 0)
+   ├─ if ACTIVATE → @Component annotation + AgenticLoopService call site
+   │                  → becomes a Phase 1-2 prerequisite (AgentRegistry/SkillRegistry wiring)
+   └─ if RETIRE  → delete ModeRegistry.java, SkillRegistry.java, ResearchContext.java
+                     → Phase 1-2 builds a fresh registry implementation instead
+```
+This decision gates scope for Phase 1 (`IntentRouterService` schema extension assumes *some* registry exists to validate `mode`/skill names against) — resolve before Phase 1 work is scheduled, though Phase 0 itself only needs the decision + documentation, not the wiring.
+
+**Implementation approach**
+- This is fundamentally a team decision, not an engineering task — Phase 0's deliverable is a short decision document (e.g. an ADR or a section in the architecture report) stating: (a) which option was chosen, (b) why, (c) what changes in Phase 1-2 as a result.
+- Recommended default absent other input: **retire `ModeRegistry`/`SkillRegistry`/`ResearchContext` now, rebuild fresh in Phase 2.** Rationale: these classes were written against `.claude/modes/*.md` and `.claude/skills/*.md` paths, but the skill tree has since been restructured to `.claude/skills/*/SKILL.md` directories (per discovery's Skill specialist findings) — the existing parsing logic is already targeting a path shape that no longer matches reality. Reactivating as-is would require rewriting the path-resolution logic anyway, at which point it's not meaningfully cheaper than a clean Phase 2 implementation that also handles the mode-content-injection gap and the naming-mismatch fix from P0-3.
+- If the team instead chooses to activate: scope becomes (1) fix path resolution to match `.claude/skills/*/SKILL.md`, (2) add `@Component`, (3) wire into `ContextBuilder`/`AgenticLoopService` to inject skill body text (closing the gap where only the name label is currently stamped), (4) address the four orphaned HR business skills' ownership question from discovery. This is materially more than Phase 0 scope — flag as Phase 2 work either way.
+- Either way, document the decision directly in code (a comment on the class, or a `docs/`-level note) so a future reader doesn't rediscover "dead code" and waste time re-analyzing it, and update `.claude/CLAUDE.md`'s canonical-structure section if it currently implies these are live.
+
+**Risks**
+- Deleting `ModeRegistry`/`SkillRegistry`/`ResearchContext` is irreversible in the sense that any undocumented internal reliance (e.g. a teammate's in-progress branch, or a test file not surfaced in this discovery pass) would break silently — do a final repo-wide + branch-aware grep immediately before deletion, not just relying on this discovery's findings.
+- Choosing "activate" without first fixing the path-resolution mismatch (`.claude/modes`/`.claude/skills` vs. actual `.claude/skills/*/SKILL.md` structure) would wire in code that silently loads nothing, recreating exactly the kind of silent-empty-layer bug found in P0-1 — this is the main technical risk of the "activate" branch.
+- Delaying this decision blocks Phase 1's `mode`/skill-name validation design (Phase 1 needs *a* registry to validate against, even a minimal new one) — treat as a scheduling risk, not just a technical one.
+
+**Test strategy**
+- Not code-testable as a Phase 0 deliverable (it's a decision, not an implementation). Verification is: confirm the decision document exists, is reviewed/approved by the team, and is reflected in `.claude/CLAUDE.md`/architecture docs so it doesn't need rediscovery.
+- If "retire" is chosen: after deletion, run a full build + repo-wide grep for the three class names to confirm zero remaining references (compile-time safety net — if anything referenced them, the build fails).
+- If "activate" is chosen (exceeds Phase 0 scope but noting for handoff): unit tests per the eventual Phase 2 backlog item, not here.
+
+**Rollback plan**
+- If "retire": deletion is a `git revert`-able commit; no runtime state to unwind since the classes were never live.
+- If "activate" (Phase 2, not Phase 0): standard feature-flag or config-toggle rollback, to be scoped when that work is actually picked up.
+- For the decision itself: no rollback needed — worst case is revisiting the decision doc if new information emerges (e.g., discovery of an external consumer).
+
+---
+
+## P0-5: Add startup validation
+
+**Problem (from discovery, synthesized across specialists):** No fail-fast checks exist today. Config drift (two model-selection paths, catalog naming mismatches, `.claude/CLAUDE.md`'s documented-but-unwired `runtime_plan_mode` pointing at a file that doesn't exist on disk) is currently only discoverable by manual code reading, not by running the app. Startup validation should surface these classes of drift automatically going forward.
+
+**Impacted files**
+- New: a startup validation component (e.g. `StartupConfigValidator` implementing `ApplicationRunner`/`CommandLineRunner`, or a set of `@PostConstruct` checks on existing config beans) — exact location/shape is an implementation-approach choice, not prescribed here since "do not write code yet"
+- [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java) — target of validation (model list non-empty, paths resolvable)
+- [ContextLoader.java](agents/src/main/java/com/northstar/employee/config/ContextLoader.java) — target of validation (org-rules-path / project-rules-path / guardrails path actually exist and are readable at startup, not discovered as empty only at first request)
+- [application.yml](agents/src/main/resources/application.yml) — source of the values being validated
+- Depends on outcome of P0-2 (single model source to validate) and P0-4 (whether to validate registry files' existence) — this task should be scoped *last* among the five, once those decisions/fixes land, so validation checks the corrected state rather than the buggy one
+
+**Dependency graph**
+```
+P0-1 (getOrgRules fix) ─┐
+P0-2 (model consolidation) ─┼─→ P0-5 (startup validation checks the corrected config surface)
+P0-4 (registry decision) ───┘
+P0-3 (naming fix) — independent, but its "1:1 match" check is a natural startup-validation rule too
+```
+P0-5 is the integration point for the other four — it should be the last item completed, and its scope should explicitly include a validation rule for each of P0-1 through P0-4's fixes (e.g., assert `orgRulesPath` resolves and is non-empty; assert model config has exactly one source; assert catalog/registry names match agent frontmatter if P0-4 activates registries; assert referenced `.claude/*` paths from `CLAUDE.md`'s "Runtime config" YAML actually exist on disk, or explicitly document which are intentionally documentation-only).
+
+**Implementation approach**
+- Fail-fast philosophy: validation should run at Spring context startup and throw (preventing the app from starting) for genuinely broken config (e.g., `ANTHROPIC_API_KEY` unset, `claude.model` empty, a configured path that doesn't exist), and WARN-log (not block startup) for softer drift (e.g., a documented-but-unwired CLAUDE.md reference like `runtime_plan_mode` pointing at a missing file — this is currently by-design "documentation, not code," per discovery, so shouldn't hard-fail unless the team decides to make it load-bearing).
+- Concretely validate: (1) `ANTHROPIC_API_KEY` env var presence (currently entirely implicit via SDK `fromEnv()` — no code today confirms it's set before the first request fails); (2) `claude.model`/`claude.models` resolve to non-empty values, closing the "Needs Verification" YAML-list-binding gap from discovery; (3) `orgRulesPath`/`projectRulesPath`/guardrails directory all resolve to existing, readable filesystem paths relative to the process's actual working directory (surfacing the `resolvePath()`-relative-to-`user.dir` fragility discovery flagged); (4) if P0-4 activates registries, assert `.claude/agents`/`.claude/skills`/`.claude/modes` paths are non-empty and every file parses without error — fail startup rather than silently loading zero definitions.
+- Keep validation logic itself simple and dependency-free (no new libraries) — this is meant to catch known drift classes, not become a general schema-validation framework.
+
+**Risks**
+- Overly strict fail-fast validation could break local/dev startup if a developer's environment legitimately lacks `ANTHROPIC_API_KEY` (e.g., running only non-AI endpoints) — consider a "validate but only warn in non-prod profile" escape hatch, or confirm with the team whether local dev always has the key set.
+- Path-resolution validation depends on the process's working directory (`user.dir`), which the discovery flagged as already fragile (`ContextLoader.resolvePath`) — validating against a relative path that happens to work in CI but not in a container with a different working directory could produce false failures; prefer resolving against an absolute/well-known base if one exists, or explicitly document the working-directory assumption as part of this task.
+- Adding hard-fail startup checks changes deployment behavior — a previously-"successfully starts but broken at request time" deployment now fails to start at all. Coordinate with whoever owns deploys/rollout before merging, since this is a behavior change with operational impact beyond code correctness.
+
+**Test strategy**
+- Unit tests for the validator in isolation: valid config → passes; each individual broken-config scenario (missing API key, empty model list, non-existent path) → fails with a clear, specific error message (not a generic stack trace).
+- Integration test: boot the full Spring context with intentionally broken `application.yml` overrides (e.g. `@TestPropertySource`) and assert context startup fails with the expected validation error, and boot with correct config and assert it starts cleanly.
+- Regression test against P0-1/P0-2/P0-3 fixes: once those are merged, confirm the validator passes against the *fixed* `application.yml`/`capability-registry.yml`/`catalog/agents.md` state — this is effectively an automated confirmation that P0-1 through P0-4 stay fixed over time (regression protection, not just new-feature testing).
+
+**Rollback plan**
+- New, additive component — if it proves too strict in production (blocking valid deployments), the safest rollback is a config toggle (e.g. `claude.validation.enabled=false` defaulting true) rather than reverting the whole commit, so the validation code stays available for re-enabling once the false-positive is understood. If no toggle was built, standard `git revert` removes the validator entirely with no other code depending on it (it's a startup-only check, nothing else calls into it).

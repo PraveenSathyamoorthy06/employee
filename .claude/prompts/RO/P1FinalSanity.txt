@@ -1,0 +1,107 @@
+# Final Architecture Sanity Review — Revised Phase 1 Plan
+
+**Review type:** Pre-implementation gate check. This pass assumes the prior review's findings are already incorporated (they are) and hunts specifically for *new* gaps introduced by the revision itself, plus anything the revision's own cross-references don't actually close.
+
+---
+
+## 1. Findings
+
+### 1.1 Must Fix Before Implementation
+
+**F1 — `RoutingDecision` (fallback path) has a singular `skill` field; `RawRoutingOutput`/`RouterResponse` use plural `skills[]`. The plan's Work Item 3 says the fallback is "adapted into the same `RawRoutingOutput` shape" but never specifies this adapter mapping.**
+- **Category:** Hidden dependency / schema evolution risk / routing contract stability
+- **Why it blocks:** Without an explicit mapping rule (wrap singular into a one-element array; empty if null), the adapter is unspecified and will be implemented ad hoc, defeating the entire point of Work Item 2's "one validation pipeline for both paths."
+- **Fix required:** Add an explicit adapter contract to Work Item 3's scope: `RoutingDecision.skill` → `RawRoutingOutput.skills` = `skill == null ? [] : [skill]`. Same explicit treatment needed for any other field-name/shape mismatch between `RoutingDecision` and `RawRoutingOutput` (verify `tools`/`mode`/`confidence`/`reason` align 1:1 — from the known shapes they do, only `skill` diverges).
+
+**F2 — Work Item 9's success criteria requires "correlation IDs match between the two audit file types" (routing-decision audit and `ContextBuilder`'s existing `logs/final-context-*.txt`), but no work item actually modifies `ContextBuilder` to accept or record a correlation ID.**
+- **Category:** Hidden dependency / auditability
+- **Why it blocks:** This is a stated success criterion with no corresponding implementation task — it will fail verification as written. Work Item 7 touches `ContextBuilder`'s signature for an unrelated reason (skill content hook) but doesn't address correlation ID propagation.
+- **Fix required:** Add correlation-ID threading into `ContextBuilder`'s audit-file naming/content as an explicit sub-scope of either Work Item 7 or Work Item 9 (not left implicit). This is a small addition but must be named as a task, or the success criterion must be weakened to not claim cross-file correlation.
+
+**F3 — Work Item 3's scope names `AgenticLoopService` as "the existing call site," but Discovery separately identified `AgentStreamController` as a parallel RSocket streaming entry point into the same flow. Work Item 7 correctly accounts for both controllers for `ContextBuilder`; Work Item 3 does not for the router.**
+- **Category:** Backward compatibility / hidden dependency
+- **Why it blocks:** If `AgentStreamController` also calls the router (directly or via a shared service), Work Item 3's rename could silently miss a second consumption point that Work Item 0's audit is specifically supposed to catch — but Work Item 3's own scope text implies only one caller is expected, which could bias how the audit results get interpreted.
+- **Fix required:** Explicitly name `AgentStreamController` as an in-scope verification target in Work Item 0, and update Work Item 3's scope to say "preserve behavior at every verified call site (see Work Item 0 audit), including the streaming variant if confirmed" rather than naming a single site.
+
+**F4 — Sequencing inconsistency: Work Item 11 (rename-vs-shim decision) is listed last (#11) but is a *precondition* for how Work Item 3 is actually implemented, not a follow-on task.**
+- **Category:** Sequencing risk
+- **Why it blocks:** As numbered, an implementer could reasonably execute items in order and build Work Item 3 as an unconditional rename before ever reaching Work Item 11's conditional logic, reintroducing exactly the risk (G1) this revision was meant to close.
+- **Fix required:** Renumber so Work Item 0 → Work Item 11's decision → Work Item 3, i.e., collapse Work Item 11 into Work Item 0's gate as its direct output ("audit produces one of two verdicts, each with a defined Work Item 3 implementation path"), not a separately sequenced later item.
+
+### 1.2 Recommended Improvement
+
+**F5 — `contexts` field is explicitly unvalidated (correctly, per prior review) but has no defensive bound (size/length/array-count cap). An unvalidated field is persisted verbatim into logs (Work Item 8) and audit files (Work Item 9).**
+- **Category:** Scalability / governance / observability
+- **Impact:** An LLM output anomaly (repetition loop, adversarial prompt content reflected back) could produce an oversized `contexts` array that bloats every log line and audit file for that request indefinitely, since nothing truncates it.
+- **Recommendation:** Add a defensive cap (e.g., max 20 items, max 500 chars each) applied uniformly regardless of semantic validity — this is a size/safety bound, not a semantic validation, so it doesn't contradict the "unvalidated" classification.
+
+**F6 — `confidenceBreakdown` map has no key-set constraint specified; validator doesn't range-check its values the way it does the top-level `confidence` field.**
+- **Category:** Schema evolution risk / validation framework completeness
+- **Impact:** Minor today (field is unused by policy logic), but inconsistent rigor could mean malformed breakdown data pollutes Work Item 5's future calibration use case before Phase 2 even begins.
+- **Recommendation:** Apply the same 0.0–1.0 clamp to each value in the map that `confidence` itself receives; no need to constrain key names yet (that can wait until Phase 2 defines the real key taxonomy).
+
+**F7 — Audit file writes (Work Item 9) are additive to the existing `ContextBuilder` audit-file write, both apparently synchronous in the request path (per Discovery's description of `ContextBuilder`'s current behavior). This doubles synchronous file I/O per request.**
+- **Category:** Scalability
+- **Impact:** Under load, two synchronous disk writes per request instead of one increases tail latency; this compounds an already-flagged (Discovery-phase) cost center rather than introducing a new one.
+- **Recommendation:** Write the routing-decision audit file asynchronously (fire-and-forget with a bounded queue/executor), or batch it with the existing context-audit write if they're already correlated by request. Do not block the response path on this write.
+
+**F8 — Mode-authorization gap (Finding I1) is documented as an accepted limitation, which is appropriate for Phase 1 scope — but the plan doesn't specify *where* this limitation is surfaced to whoever operates the system (e.g., a runbook note, an ADR, or just this plan document).**
+- **Category:** Governance
+- **Recommendation:** Add one line to CLAUDE.md's guardrails section (or a short ADR) stating mode validation is existence-only, not authorization-based, so this isn't only discoverable by reading this plan.
+
+### 1.3 Future Enhancement
+
+**F9 — `contexts` taxonomy definition (deferred per prior review) remains the single largest piece of unfinished conceptual work blocking real Phase 2 context-loading integration.** Tracked, not a Phase 1 blocker — explicitly deferred by design.
+
+**F10 — `DefinitionSource` interface's reserved `definition(name): DefinitionMetadata` extension point has no concrete shape yet — appropriately deferred until `AgentRegistry`/`SkillRegistry` requirements are known.** No action needed now.
+
+**F11 — Fail-open confidence policy (LOW tier → all tools) is unchanged and untouched by this revision, as intended.** Carried forward to Phase 2/3 backlog per the existing plan; not a Phase 1 gap.
+
+---
+
+## 2. Schema and Framework Validation
+
+| Element | Status | Note |
+|---|---|---|
+| **RouterResponse changes** | ✅ Valid, with 1 fix needed | Fields (`intent`, `primaryAgent`, `secondaryAgents`, `skills`, `tools`, `mode`, `contexts`, `confidence`, `confidenceBreakdown`, `schemaVersion`, `source`) are coherent and versioned. Needs F5/F6 bounds added. |
+| **Intent schema** (`intent` field) | ✅ Valid | Single string field, validated implicitly by being free-text passed through; no structural risk identified. |
+| **Agent schema** (`primaryAgent`/`secondaryAgents`) | ✅ Valid, contingent on F3 | Validated against `DefinitionSource`; sound design, but F3's call-site gap must close first. |
+| **Skill schema** (`skills[]`) | ⚠️ Blocked by F1 | Design is sound (now validated, symmetric with agents/modes) but the fallback-path adapter mapping from `RoutingDecision.skill` (singular) is unspecified — must be resolved before implementation, not just before merge. |
+| **Context schema** (`contexts[]`) | ⚠️ Needs F5 | Correctly scoped as unvalidated/experimental; needs a defensive size bound before it's safe to persist unconditionally. |
+| **Confidence model** (`confidence` + `confidenceBreakdown`) | ✅ Valid, with F6 | Core scalar unchanged (safe); breakdown addition is additive and non-blocking, but should get the same range validation as the primary field. |
+| **Validation framework** (`RoutingValidator`) | ✅ Valid, contingent on F1 | Field-by-field, degrade-not-throw design is sound and consistent across both LLM and fallback paths — *once* the fallback adapter (F1) is made explicit. |
+
+---
+
+## 3. Is Phase 1 Implementation Ready?
+
+**No — not yet.** The plan is structurally sound and resolves everything the prior review raised, but this sanity pass surfaced four **Must Fix** items that are gaps in the plan's own internal consistency (not new architectural objections). None require re-opening the design; all are scope clarifications that should take under a day combined to resolve in the plan document itself.
+
+### Blockers (must be resolved in the plan before implementation starts)
+
+1. **F1** — Specify the exact `RoutingDecision` → `RawRoutingOutput` field adapter, particularly the singular-`skill`-to-plural-`skills` mapping.
+2. **F2** — Either add correlation-ID threading into `ContextBuilder`'s existing audit-file mechanism as a named sub-task, or remove the cross-file-correlation claim from Work Item 9's success criteria.
+3. **F3** — Confirm (via Work Item 0's audit) whether `AgentStreamController` calls the router directly, and update Work Item 3's scope to cover every confirmed call site rather than naming `AgenticLoopService` alone.
+4. **F4** — Resequence Work Item 11 so the rename-vs-shim decision is resolved as part of Work Item 0's gate, before Work Item 3 is implemented — not after it in numbering.
+
+These are documentation/scope-precision fixes to the plan, not design reversals — once corrected, the plan converts directly to the implementation gates below.
+
+### Once Blockers Are Resolved: Final Implementation Gates
+
+- **Gate A (Verification):** Work Item 0 complete, including the `AgentStreamController` question (F3) — written verification note produced and reviewed.
+- **Gate B (Rename Decision):** Work Item 11's branch decision made explicitly from Gate A's evidence, documented before any router class is touched (resolves F4's sequencing).
+- **Gate C (Shared Abstractions):** Work Items 1 and 2 complete and unit-tested independently, with zero references from quarantined registries (verified against ADR-0001).
+- **Gate D (Adapter Contract):** F1's explicit fallback-to-raw mapping documented and unit-tested before Work Item 3 is considered complete.
+- **Gate E (Router + Validation):** Work Items 3, 4, 5, 6 complete; full regression suite green; `contexts` bound (F5) and `confidenceBreakdown` range check (F6) included in Work Item 4's validator scope.
+- **Gate F (Context Hook):** Work Item 7 complete and regression-verified as byte-identical output.
+- **Gate G (Observability + Audit):** Work Items 8 and 9 complete, with F2's correlation-ID-to-`ContextBuilder` linkage actually implemented (not just claimed), and F7's async-write recommendation applied or explicitly deferred with rationale.
+- **Gate H (Design Note):** Work Item 10's `ExecutionPlan` design note published — no code required.
+
+### Recommended Implementation Sequence (post-fix)
+
+```
+0 → (Gate A) → 11's decision (Gate B) → 1, 2 (parallel, Gate C) → F1 adapter (Gate D)
+→ 3 → 4 → 5 → 6 (Gate E) → 7 (parallel-eligible, Gate F) → 8 → 9 (Gate G) → 10 (anytime, Gate H)
+```
+
+Work Items 1, 2, and 7 remain parallelizable as originally designed; everything downstream of the router rename (3–6, 8–9) remains strictly sequential due to real data-flow dependencies, not artificial process gating.

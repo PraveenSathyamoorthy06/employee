@@ -1,0 +1,178 @@
+## ARCHITECTURE INVENTORY
+
+**Top-level structure**
+- `agents/` — Spring Boot Java backend (Maven, `com.northstar.employee`)
+- `bot/` — React frontend
+- `.claude/` — repo-local agent/skill/prompt configuration (source of truth per [CLAUDE.md](.claude/CLAUDE.md))
+
+**Key backend modules (candidate entry points)**
+- `controller/`: `OrganizationController.java`, `AgentStreamController.java`, `AnthropicController.java`
+- `service/`: `OrganizationDataService.java`, `MemorySummarizer.java`, `RouterService.java`, `AgenticLoopService.java`
+- `tool/`: `Tool.java`, `ToolResult.java`, `ToolRegistry.java`, `ToolRouter.java`, `RouterResponse.java`, `ModeRegistry.java`, `SkillRegistry.java`, `tool/impl/{SearchEmployeeTool,GetDepartmentInfoTool,GetOpenPositionTool}.java`
+- `config/`: `ClaudeProperties.java`, `ContextBuilder.java`, `ContextLoader.java`, `GlobalExceptionHandler.java`, `RSocketConfig.java`, `CorsConfig.java`
+- `model/`: `RoutingDecision.java`, `ToolRoute.java`, `SkillDefinition.java`, `ModeDefinition.java`, `StructuredFinding.java`, `ResearchContext.java`, `AgentReplyRequest/Response.java`, `AgentStreamEvent.java`, plus data DTOs
+- Entry point: `EmployeeBackendApplication.java`
+
+**Notable finding (pending specialist verification):** `RouterService`, `RoutingDecision`, `ToolRouter`, `RouterResponse`, `ModeRegistry`, `SkillRegistry` already exist in the codebase — this suggests some deterministic-routing scaffolding may already be in place, ahead of what the prompt assumes is purely prompt-driven. Marked **Needs Verification** by Runtime/Routing specialists.
+
+**Frontend candidate files**: `bot/src/App.jsx`, `bot/src/claude/config.js`, `bot/src/claude/toolMetadataCache.js`, `bot/src/rsocket/agentStreamClient.js`
+
+**.claude/ structure**
+- `agents/` — 12 `*.agent.md` definitions (architecture, claude, config, governance, prompt, review, routing, runtime, security, skill, synthesiser, tool)
+- `catalog/` — `agents.md`, `modes.md`, `skills.md` (registry-like catalogs — directly relevant to "agent registry design" deliverable)
+- `skills/` — per-skill directories (mirrors agents 1:1, plus `code-review`)
+- `modes/`, `guardrails/`, `prompts/`, `examples/`, `commands/`
+- `capability-registry.yml` — root-level registry file, high relevance
+- `audit/` — **three prior audit reports** (`architecture-design-review.md`, `ar-design-review-2.md`, `context-fork-audit.md`) — prior analysis exists and should be checked for conflicts/reuse before re-deriving.
+
+**Candidate files for Phase 3 (deep inspection, capped at 10):**
+1. `OrganizationController.java`
+2. `AgenticLoopService.java`
+3. `RouterService.java`
+4. `ToolRouter.java` / `RoutingDecision.java`
+5. `ContextBuilder.java` / `ContextLoader.java`
+6. `ClaudeProperties.java`
+7. `capability-registry.yml`
+8. `catalog/agents.md`, `catalog/skills.md`, `catalog/modes.md`
+9. `audit/architecture-design-review.md` (prior findings — check before re-analyzing)
+
+Proceeding to **Phase 2: Specialist Delegation** — dispatching Runtime, Config, Governance, Prompt, and Skill agents in parallel now.
+
+All five specialist agents (Runtime, Config, Governance, Prompt, Skill) are running in the background analyzing their respective domains. I'll wait for their checkpoints to come back before moving to Phase 3 (dependency mapping) and the final consolidated report.
+
+Runtime specialist checkpoint received — key finding: routing is already a two-tier hybrid (LLM-driven `RouterService` on the happy path, deterministic `ToolRouter` keyword-matcher only as fallback), and `ModeRegistry`/`SkillRegistry` exist but are completely unwired dead code. Waiting on the other four specialists (Config, Governance, Prompt, Skill) before consolidating.
+
+Prompt specialist checkpoint received — confirms `.claude/prompts/*.txt` are orphaned (never loaded by Java); the real system prompt is assembled from org rules/guardrails/CLAUDE.md via `ContextBuilder`/`ContextLoader`, and `RouterService`'s router prompt is a separate, undocumented hardcoded string not tracked under `.claude/prompts/`. Still waiting on Config, Governance, and Skill specialists.
+
+Skill specialist checkpoint received — key finding: two structurally disconnected skill families exist (the 12-agent architecture-discovery graph vs. the 4 orphaned Northstar HR business skills), plus a naming-key mismatch between `capability-registry.yml`/catalogs (`security-agent`) and real agent frontmatter (`security`). Still waiting on Config and Governance specialists before consolidating.
+
+Config specialist checkpoint received — confirms no genuine registry-loading exists in production (`ModeRegistry`/`SkillRegistry` dead code), credentials are entirely env-var-implicit, and there are two divergent model-selection mechanisms plus CLAUDE.md's "Runtime config" YAML block is documentation-only, unparsed by Java. Waiting on Governance specialist to complete Phase 2.
+
+All five specialist checkpoints are in. Moving to Phase 3 (Dependency Mapping) and Phase 4 (Final Consolidation) — synthesizing without re-deriving any specialist's analysis.
+
+## DEPENDENCY REPORT
+
+**Module Dependency Map (live request path for `/api/organization/generate-reply`)**
+
+```
+OrganizationController.generateReply()
+  └─ AgenticLoopService.generateReply(prompt, selectedDepartment)
+       ├─ RouterService.classify(prompt)                 [LLM call #1 — routing]
+       │    ├─ AnthropicOkHttpClient.fromEnv() (own client instance)
+       │    ├─ hardcoded inline router system prompt (not in .claude/prompts/)
+       │    ├─ success → RouterResponse{intent,mode,skills,tools,confidence,reason}
+       │    └─ failure/empty/unparseable → ToolRouter.classify() [deterministic keyword fallback]
+       │                                     → RoutingDecision{tools,skill,mode,confidence,reason}
+       ├─ ContextBuilder.buildContext(prompt, selectedSkill, selectedMode)
+       │    ├─ ContextLoader.getOrgRules()        [BUG: silently returns "" — path is now a directory]
+       │    ├─ ContextLoader.getProjectRules()    [reads .claude/CLAUDE.md as raw prose]
+       │    ├─ ContextLoader.getCompactGuardrail()[walks .claude/guardrails/*.md; classpath guardrails.json = dead fallback]
+       │    └─ metadata stamp: rules-version, selected-skill/mode labels only (skill/mode body text never injected)
+       ├─ ToolRegistry.toApiTools([routerResponse.tools()] or all)   [tool subset only if confidence ≥ 0.75]
+       ├─ AnthropicOkHttpClient.fromEnv() (second, separate client instance) [LLM call #2..N — agentic loop, max 5 iterations]
+       │    └─ on TOOL_USE → ToolRegistry.execute() → {SearchEmployeeTool, GetDepartmentInfoTool, GetOpenPositionTool} → OrganizationDataService
+       ├─ MemorySummarizer.summarize()  [local, non-LLM truncation; intra-request only, no cross-request memory]
+       └─ AgentReplyResponse ← OrganizationController ← HTTP 200/400/500 (GlobalExceptionHandler leaks raw exception text)
+
+AgentStreamController (RSocket) duplicates the same loop → AgentStreamEvent stream, same two-client/two-LLM-call pattern.
+```
+
+**Orphaned/dead-code modules (present, zero call sites outside their own file):**
+`ModeRegistry.java`, `SkillRegistry.java`, `ResearchContext.java` — not Spring beans, not invoked anywhere.
+
+**Design-time-only tree (consumed by the Claude Code harness/agent-team, not the Spring Boot app):**
+`.claude/agents/*.agent.md` (12 discovery agents, strict tree: `architecture` → {`runtime`,`config`,`governance`,`prompt`,`skill`,`synthesiser`}; `runtime` → {`tool`,`claude`,`routing`}; `governance` → {`security`}; `review` is a second, independent root) ↔ `.claude/skills/*/SKILL.md` (1:1 with 12 agents, plus `code-review`) ↔ `.claude/catalog/*.md` + `capability-registry.yml` (router-training data for *this* harness, not tool-keyed, and keyed by mismatched `*-agent` names). No circular references in this tree.
+
+**Structurally disconnected fourth track:** `employee-search`, `manager-insights`, `org-comparison`, `workforce-analytics` skills — the actual Northstar HR business skills, tool-bound (`search_employee`, `get_department_info`, `get_open_position`) but owned by **no agent** in the 12-agent graph, and **not read by any Java code** (the Spring app never loads skill bodies at all, per Prompt/Runtime specialists).
+
+**Cross-cutting concerns:**
+- Two independent, uncoordinated model-selection mechanisms (`ClaudeProperties.model` vs. `RouterService`'s `CLAUDE_MODEL` env var).
+- Two independent Anthropic client instances (`RouterService`, `AgenticLoopService`) — no shared connection pool/config.
+- `.claude/CLAUDE.md` "Runtime config" YAML is documentation only, injected as prose text, never parsed — `allowed_models`, `token_budget: 16000`, `backend.runtime_plan_mode` (file doesn't even exist), `mode_defaults.admin_editable` are all unenforceable by code today.
+- Naming mismatch between `capability-registry.yml`/`catalog/agents.md` (`security-agent`) and real agent frontmatter (`security`) — would break any router keyed on the catalog.
+- Prior audits (`architecture-design-review.md`) are materially outdated (claim `ContextBuilder` doesn't exist); `ar-design-review-2.md` is closer but also has resolved/stale points (tool-narrowing is now implemented; `GuardrailLoader.java` no longer exists).
+
+---
+
+# Final Report
+
+## 1. Current Architecture Assessment
+
+**Orchestration flow today:** `/api/organization/generate-reply` is a thin controller → one service (`AgenticLoopService`) that runs a bounded agentic loop directly against the raw Anthropic SDK client. Routing is a **two-tier hybrid, still prompt-driven on the happy path**: `RouterService` makes a *second, separate LLM call* with its own undocumented inline system prompt to produce `{intent, mode, skills, tools, confidence, reason}` JSON; only on LLM/parse failure does it fall through to `ToolRouter`'s deterministic keyword matcher. So the task's premise — "orchestration is currently prompt-driven" — **holds for the happy path**, but a deterministic skeleton (`ToolRouter`, plus `RouterResponse`/`RoutingDecision` value types already consumed structurally by `AgenticLoopService`) already exists and is closer to Phase-1/Phase-2 than the brief assumes.
+
+**Delegation mechanism:** Structured (JSON schema), not free-text — `AgenticLoopService` deterministically consumes `routerResponse.skills()/tools()/mode()/confidence()` in Java (narrows tool exposure only when confidence ≥ 0.75, fail-open to all tools otherwise). What's missing versus the target schema: no `primaryAgent`/`secondaryAgents`/`contexts` fields, no agent-registry dispatch, and skill *bodies* (behavioral instructions in `SKILL.md`) are never loaded — only the skill name label is stamped into context metadata.
+
+**Separation of responsibilities:** Reasonably clean at the tool layer (`Tool` interface + `ToolRegistry` auto-discovery of `@Component` beans) and at the context-assembly layer (`ContextBuilder`/`ContextLoader`, layered/deduped/size-capped, with per-request audit persistence to `logs/final-context-*.txt`). Poor at the registry layer: `ModeRegistry`/`SkillRegistry` exist with real parsing logic but are entirely unwired dead code — either an abandoned migration attempt or a scaffold left mid-build.
+
+**Reusable components identified:**
+- `ToolRegistry` — clean extension point, no changes needed to add tools.
+- `ContextBuilder`/`ContextLoader` — reusable regardless of routing approach (fix the `getOrgRules()` directory-read bug first).
+- `ToolRouter` — deterministic keyword classifier, currently demoted to fallback; candidate to promote to primary.
+- `ModeRegistry`/`SkillRegistry` — parsing logic already written for `.claude/modes`/`.claude/skills` frontmatter; needs a bean annotation + call site to become live, or a decision to retire it.
+- `RouterResponse`/`RoutingDecision`/`ToolRoute` — stable value types both routers already emit/consume; a new deterministic router can swap implementations without touching `AgenticLoopService`'s consumption code.
+
+**Governance reality check:** every `.claude/guardrails/*` rule (privacy, data-access, response-format, hallucination) is advisory prompt text only — zero code-level enforcement (no PII redaction, no verify-tool-was-called check, no response-shape validation). `mode_defaults.admin_editable: false` and the whole "Runtime config" contract in CLAUDE.md are unenforceable documentation, not live config.
+
+## 2. Routing Design Proposal
+
+**Target shape (from the prompt's own schema):**
+```json
+{ "intent": "", "primaryAgent": "", "secondaryAgents": [], "skills": [], "tools": [], "mode": "", "contexts": [], "confidence": 0.0 }
+```
+
+**Recommended Java architecture**
+
+- **`IntentRouterService`** (evolves `RouterService`): single LLM call, but with the router's system prompt promoted from an inline string to a tracked, version-controlled file (mirroring `.claude/prompts/`), and its output schema extended to the full target shape (`primaryAgent`, `secondaryAgents`, `contexts` added to today's `RouterResponse`). Output validated against closed enums (registered agent names, registered mode names) before use — not accepted as free JSON.
+- **Deterministic fallback**: promote/harden `ToolRouter`'s keyword logic as the confidence-below-threshold path, or as the primary path if the org decides to remove the LLM router call entirely for cost/latency/determinism reasons (open design decision — see Migration Plan).
+- **`AgentRegistry`** (new, or repurpose `ModeRegistry`'s parsing pattern): loads `.claude/agents/*.agent.md` frontmatter into a `AgentDefinition` record (`name`, `delegatesTo`, `handoffFrom`, `allowedTools`, `routingBoundary`). Must use the **real** frontmatter `name` field as the key (not the `-agent`-suffixed names in `capability-registry.yml`/`catalog/agents.md` — that mismatch must be fixed at the source before it's used as router training data).
+- **`SkillRegistry`** (repair, don't rebuild): the existing class already parses `.claude/skills/*/SKILL.md`-equivalent frontmatter; wire it as a `@Component`, point it at the restructured `.claude/skills/*/SKILL.md` paths, and — critically — load the skill's **body** into context, not just its name label, closing the gap the Prompt specialist found.
+- **`ContextLoadingStrategy`**: extend `ContextBuilder`/`ContextLoader` to accept a `RoutingDecision`-equivalent and load *only* the routed skill's body + routed mode's behavioral text (currently mode content is never injected at all) + guardrails, respecting the existing `MAX_CONTEXT_CHARS`/token-estimate guard. Fix the `getOrgRules()` directory-read bug as part of this work — it's currently a silent no-op layer.
+- **`ExecutionPipeline`** (new orchestrator, e.g. `DeterministicOrchestrator`): `IntentRouterService.classify()` → validate against `AgentRegistry`/`SkillRegistry` → `ExecutionPlan` (ordered primary + secondary agent/skill/tool set) → invoke deterministically in Java (loop/parallel per plan, not per LLM free-reasoning) → aggregate → hand to a synthesis step (mirrors the design-time `synthesiser` agent's role, but as code, not a markdown-defined agent).
+
+**Consolidation prerequisites** (must precede any router redesign, not follow it): unify the two model-selection paths onto `ClaudeProperties` only; delete or wire `ModeRegistry`/`SkillRegistry`; decide the fate of the 4 orphaned HR business skills (in scope for the new router or not — they're currently unreachable from anything); normalize the `-agent` suffix naming mismatch across `capability-registry.yml`/`catalog/agents.md`/real frontmatter; refresh `catalog/skills.md` (stale `reporting`/`review`, missing `code-review`/`governance`/`synthesiser`).
+
+## 3. Edge Case Analysis
+
+| Edge case | Current behavior | Gap for deterministic design |
+|---|---|---|
+| Multiple matching intents/agents | Not handled — `RouterResponse.skills()` takes only `.get(0)` | Need explicit tie-break rule or multi-agent fan-out, not silent first-element pick |
+| Confidence below threshold | Fail-open: attaches **all** tools (`AgenticLoopService.java:176-181`) | Should be a defined refusal/narrow/escalate policy, not "widen surface area" |
+| No matching skill/agent | Needs Verification — no explicit "no match" path found; router defaults to `"unknown"` intent, `"execution"` mode | Must define default agent/skill and log distinctly from a genuine low-confidence match |
+| No matching tool | `ToolRegistry.execute()` behavior on unknown tool name — Needs Verification, not traced by specialists | Should fail the loop iteration explicitly, not proceed silently |
+| Agent conflict (multiple primary candidates) | N/A — no `primaryAgent` field exists yet | New field needs explicit conflict-resolution rule before implementation |
+| Recursive delegation / circular dependencies | None found in the 12-agent discovery tree (verified acyclic by Skill specialist); N/A in the live HR-runtime path since no agent registry is wired yet | Must add cycle detection once `AgentRegistry`/delegation graph is live — don't assume today's acyclic doc structure holds after edits |
+| Context overload | Handled: `ContextBuilder.exceedsSafeLimit()` short-circuits with canned failure response | Keep this pattern; extend the same guard to cover injected skill/mode bodies once those are added |
+| Token budget exhaustion | Partial: hardcoded `MAX_TOKENS=1024`, `MAX_CONTEXT_CHARS=12000` — bear **no relationship** to CLAUDE.md's documented `token_budget: 16000` | Reconcile documented budget with actual code constants; make budget configurable, not four different hardcoded ceilings |
+| Missing skill/agent definitions | `ModeRegistry`/`SkillRegistry` parse files but are unwired — a missing file today has no observable effect since nothing loads it | Once wired, a missing definition must fail loudly (startup validation), not silently degrade |
+| Partial workflow execution | `MAX_ITERATIONS=5` loop cap returns a canned "too many steps" message, no partial-state logging beyond SLF4J + context-audit file | Add structured partial-result capture for human review, not just a canned string |
+| Agent/tool failure | Generic catch-all in `AgenticLoopService`/`GlobalExceptionHandler` returns **raw exception text to the client** (privacy/security risk) | Sanitize client-facing errors; log detail server-side only |
+| LLM classification failure | Handled — `RouterService.fromFallback()` → `ToolRouter` keyword match | Keep this pattern as the fallback tier in the new design |
+| Retry scenarios | None found — no retry/backoff config on either Anthropic client instantiation | Needs Verification against SDK defaults; should be explicit, bounded, and logged |
+| Conversation continuation / multi-turn context retention | **Not implemented** — stateless across HTTP calls, no session ID, no persisted history | Must be an explicit design decision (stateless vs. session store) before Phase 2, not an afterthought |
+| Stateless vs. stateful execution | Currently fully stateless per request (only intra-loop compaction via `MemorySummarizer`) | Confirm this is intentional for the HR assistant use case, or scope session storage into the migration |
+| Cross-agent context propagation | N/A today — no multi-agent execution occurs in the live HR path (only the design-time discovery-agent tree does this, via checkpoints) | New orchestrator needs an explicit `ExecutionPlan`/context object shared across dispatched agents |
+| Concurrent agent execution | N/A — current loop is strictly sequential (one Anthropic call at a time, `Schedulers.boundedElastic()` only for blocking-off-thread, not parallelism) | If `secondaryAgents` execute in parallel, need result-aggregation and timeout handling per agent |
+| Result aggregation conflicts | N/A in the live HR path; design-time tree has a dedicated `synthesiser` agent role for exactly this, but it's a markdown-defined convention, not code | Formalize as a code-level aggregation step, reusing the synthesiser pattern |
+| Human escalation paths | None — no confidence-based refusal, no ticket/dead-letter queue; only SLF4J logs + per-request context dump | Define an explicit escalation path (e.g., confidence < X → human review flag) as part of the router redesign |
+
+## 4. Migration Plan
+
+**Phase 0 — Stabilize before migrating (not optional, given findings above):**
+Fix `getOrgRules()` directory-read bug; unify model-selection onto `ClaudeProperties`; sanitize client-facing exception messages; decide fate of `ModeRegistry`/`SkillRegistry`/`ResearchContext` (wire or delete); resolve `-agent` naming mismatch in `capability-registry.yml`/`catalog/agents.md`; decide whether the 4 orphaned HR skills are in scope.
+
+**Phase 1 — Formalize the LLM Intent Router (low risk, builds on existing code):**
+Move `RouterService`'s inline system prompt into a tracked file; extend `RouterResponse`/`RoutingDecision` to the full target schema (`primaryAgent`, `secondaryAgents`, `contexts`); add enum-based validation of `mode`/agent names against real registries instead of accepting arbitrary strings. This is largely additive to `RouterService`, not a rewrite.
+
+**Phase 2 — Stand up registries and deterministic dispatch (medium risk):**
+Wire `AgentRegistry` (new) and repaired `SkillRegistry` as Spring beans reading `.claude/agents/*.agent.md` and `.claude/skills/*/SKILL.md`; replace `AgenticLoopService`'s direct router-response consumption with an `ExecutionPlan` built by a new `DeterministicOrchestrator`; keep `ToolRegistry`/tool dispatch unchanged (it's already a clean extension point).
+
+**Phase 3 — Deterministic Agent Execution (highest risk — sequencing/concurrency/aggregation are net-new):**
+Implement ordered/parallel dispatch of `primaryAgent`/`secondaryAgents` per `ExecutionPlan`, a code-level result-aggregation/synthesis step, and the edge-case policies defined in section 3 (low-confidence handling, escalation, retry, partial-execution capture). Only at this phase does "code-driven orchestration" fully replace the current single-service agentic loop.
+
+**Sequencing rationale:** each phase is independently shippable and reuses existing, evidence-verified components (`ToolRouter`, `RouterResponse`, `ContextBuilder`, `ToolRegistry`) rather than a rewrite — the codebase is closer to the target architecture than the original prompt assumed, but the Phase 0 fixes are prerequisites because several "existing" components (`ModeRegistry`, `SkillRegistry`, guardrail enforcement, model config) are currently either dead code or silently broken, and building Phase 1–3 on top of them without first confirming/fixing would inherit those defects into the new orchestrator.
+
+---
+
+**Enterprise readiness:** Not yet — credential handling is env-only with no verified secrets pipeline, guardrails are unenforced by code, error responses leak internals, and there is no session/state model for multi-turn conversations. These are pre-existing gaps independent of the routing migration and should be flagged to the team alongside the migration plan.
+
+**Sources:** [OrganizationController.java](agents/src/main/java/com/northstar/employee/controller/OrganizationController.java), [AgenticLoopService.java](agents/src/main/java/com/northstar/employee/service/AgenticLoopService.java), [RouterService.java](agents/src/main/java/com/northstar/employee/service/RouterService.java), [ToolRouter.java](agents/src/main/java/com/northstar/employee/tool/ToolRouter.java), [ContextBuilder.java](agents/src/main/java/com/northstar/employee/config/ContextBuilder.java), [ContextLoader.java](agents/src/main/java/com/northstar/employee/config/ContextLoader.java), [ClaudeProperties.java](agents/src/main/java/com/northstar/employee/config/ClaudeProperties.java), [ModeRegistry.java](agents/src/main/java/com/northstar/employee/tool/ModeRegistry.java), [SkillRegistry.java](agents/src/main/java/com/northstar/employee/tool/SkillRegistry.java), [capability-registry.yml](.claude/capability-registry.yml), [catalog/agents.md](.claude/catalog/agents.md), [audit/architecture-design-review.md](.claude/audit/architecture-design-review.md), [audit/ar-design-review-2.md](.claude/audit/ar-design-review-2.md).

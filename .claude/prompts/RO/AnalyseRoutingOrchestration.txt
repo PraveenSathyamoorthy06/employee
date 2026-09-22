@@ -1,0 +1,132 @@
+Analyze the existing codebase and fully understand the current Enterprise AI integration implemented for the endpoint:
+
+    /api/organization/generate-reply
+
+Specifically investigate:
+
+1. Anthropic SDK integration
+   - How the Anthropic client is initialized.
+   - How API credentials are resolved from environment variables/configuration.
+   - Request/response lifecycle.
+   - Message construction and conversation history handling.
+   - How chat context is retained across iterations.
+   - How prompts, system instructions, tools, and model parameters are currently passed.
+
+2. End-to-end execution flow
+   - Trace the complete request path from controller -> service -> AI integration layer -> Anthropic SDK -> response generation.
+   - Identify orchestration points, extension points, and reusable abstractions.
+   - Document all components involved in prompt creation, context loading, memory retention, and response synthesis.
+
+3. Existing Agent & Skill Framework
+   - Review the complete employee/.claude/ directory.
+   - Analyze all agents, skills, prompts, delegation rules, and orchestration patterns.
+   - Understand current prompt-based agent selection, skill invocation, delegation logic, specialization boundaries, and synthesis flow.
+   - Produce a dependency map showing relationships between agents, skills, tools, and workflows.
+
+Goal:
+Move from prompt-driven orchestration to deterministic code-driven orchestration.
+
+Future target architecture:
+
+Phase 1: Intent Routing
+
+Given a user prompt, use an LLM-powered classifier/router to identify:
+
+- intent
+- primary agent
+- secondary agents
+- required skills
+- required tools
+- execution mode
+- confidence score
+- context requirements
+- conversation scope
+- domain classification
+
+Expected router output:
+
+{
+  "intent": "",
+  "primaryAgent": "",
+  "secondaryAgents": [],
+  "skills": [],
+  "tools": [],
+  "mode": "",
+  "contexts": [],
+  "confidence": 0.0
+}
+
+Phase 2: Deterministic Orchestration
+
+Based on router output:
+
+- Load relevant agent markdown definitions.
+- Load relevant skill markdown definitions.
+- Load only required context.
+- Build execution plan.
+- Invoke agents deterministically via Java orchestration.
+- Control delegation in code rather than relying on prompt instructions.
+- Aggregate findings and route them to synthesizer.
+
+Required Analysis Deliverables:
+
+1. Current Architecture Assessment
+   - Existing orchestration flow.
+   - Current delegation mechanism.
+   - Separation of responsibilities.
+   - Reusable components.
+
+2. Routing Design Proposal
+   - Recommended Java architecture.
+   - Router service design.
+   - Agent registry design.
+   - Skill registry design.
+   - Context loading strategy.
+   - Execution pipeline.
+
+3. Edge Case Analysis
+
+Include all relevant edge cases, such as:
+
+- Multiple matching intents.
+- Multiple matching agents.
+- Confidence below threshold.
+- No matching skill.
+- No matching agent.
+- Agent conflict.
+- Recursive delegation.
+- Circular dependencies.
+- Context overload.
+- Token budget exhaustion.
+- Missing skill definitions.
+- Missing agent definitions.
+- Partial workflow execution.
+- Agent failure.
+- Tool failure.
+- LLM classification failure.
+- Retry scenarios.
+- Conversation continuation.
+- Stateless vs stateful execution.
+- Multi-turn context retention.
+- Cross-agent context propagation.
+- Concurrent agent execution.
+- Result aggregation conflicts.
+- Human escalation paths.
+
+4. Migration Plan
+
+Provide a phased migration plan from:
+
+Prompt-Based Delegation
+        ->
+LLM Intent Router
+        ->
+Java Orchestrator
+        ->
+Deterministic Agent Execution
+
+Focus only on the routing and orchestration functionality at this stage.
+
+Do not implement code yet.
+
+First perform a comprehensive exploration of the codebase and provide architecture findings, orchestration gaps, routing design recommendations, potential risks, and edge-case considerations before proposing implementation changes.
