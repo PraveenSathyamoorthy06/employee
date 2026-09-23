@@ -1,0 +1,102 @@
+# Phase 2 Plan Review
+
+Reviewing my own [Phase 2 Technical Execution Plan](#) against the six focus areas. Two of the named areas (`ExecutionContext`, `DeterministicOrchestrator`) do not exist as proposed classes in that plan — I address why, and whether that's correct or a gap, for each.
+
+## 1. AgentRegistry
+
+**Risk:** My Phase 2 plan deliberately excludes `AgentRegistry`, deferring it to Phase 3. But the earlier Migration Plan (in the discovery report) explicitly named `AgentRegistry` + `DeterministicOrchestrator` as **Phase 2** scope. That's an unreconciled phase-numbering conflict between the two documents — anyone building against the Migration Plan's "Phase 2" would expect agent-level dispatch; this plan's "Phase 2" only resolves skill/mode/tools.
+
+**Gap:** No forward-compatible placeholder for `primaryAgent` anywhere in `ExecutionPlan`. When Phase 3 adds it, every consumer of `ExecutionPlan` gets touched again.
+
+**Improvement:** Either (a) rename this document's scope explicitly (e.g. "Phase 2a — Routing Validation") to stop colliding with the Migration Plan's phase numbers, or (b) fold a stub `primaryAgent` field (constant-valued, e.g. `"northstar-hr-assistant"`) into `ExecutionPlan` now so Phase 3 extends rather than reshapes it.
+
+**Recommendation:** **P1** — reconcile phase naming across documents before kickoff. **P2** — add the stub field.
+
+## 2. SkillRegistry activation
+
+**Risk (previously unflagged, significant):** `SkillRegistry.loadAll()` as specified in WP1 loads **all** `.claude/skills/<name>/SKILL.md` directories — but per the discovery report, that tree contains two structurally unrelated families: the 4 Northstar HR runtime skills (`employee-search`, `manager-insights`, `org-comparison`, `workforce-analytics`) and the 12 meta architecture-discovery-agent skills (`architecture-discover`, `runtime`, `config`, `claude`, etc. — used by *this Claude Code harness*, not the HR chatbot). If `RoutingPlanValidator` resolves against an unfiltered `SkillRegistry`, an end-user HR query could theoretically validate against `architecture-discover` as a "known skill" — a category error with no runtime meaning, and a route straight into confusing/undefined behavior.
+
+**Gap:** WP1 has no domain filter and no test asserting the registry excludes non-HR skills.
+
+**Improvement:** Add an explicit allow-list (or a `domain`/`runtime` front-matter field on the 4 HR `SKILL.md` files) and filter in `SkillRegistry.loadAll()` — or, simpler and lower-risk, have the HR runtime construct its registry from a hardcoded path list of the 4 known skills rather than a directory glob, until the domain-separation is formalized.
+
+**Recommendation:** **P0** — must be fixed before WP1 ships; this is a correctness gap, not a style preference.
+
+## 3. ExecutionPlan
+
+**Risk:** `ExecutionPlan` carries the resolved decision but no provenance — whether it came from the LLM router or the `ToolRouter` keyword fallback is lost. This directly weakens the discovery report's own recommendation (§3 edge cases) to distinguish "genuine low confidence" from other failure modes for future escalation logic.
+
+**Gap:** No `source` field; debugging a bad routing decision in production requires cross-referencing the `logs/final-context-*.txt` audit dump rather than reading it off the plan object itself.
+
+**Improvement:** Add a `RoutingSource { LLM_ROUTER, KEYWORD_FALLBACK }` enum field to `ExecutionPlan`. This is a one-field, additive, non-breaking change — not scope creep.
+
+**Recommendation:** **P1** — cheap to add now, expensive to retrofit once Phase 3 depends on `ExecutionPlan`'s shape.
+
+## 4. ExecutionContext
+
+**Finding:** This class does not appear in my plan at all — `ExecutionPlan` (a decision record) is the only new type; there is no separate request-scoped `ExecutionContext` (conversation id, accumulated tokens, cross-agent propagation state, etc.).
+
+**Assessment:** This is the correct call for Phase 2, not an oversight. Nothing in Phase 2's scope needs a context object distinct from existing method parameters (`prompt`, `selectedDepartment`) plus `ExecutionPlan` — there is exactly one execution path, sequential, single-agent. Introducing `ExecutionContext` now, with no multi-agent dispatch to propagate state across, would be a textbook premature abstraction: a class built for a consumer that doesn't exist yet.
+
+**Gap:** The plan never says this explicitly — it just silently omits the class, which is why it reads as ambiguous under review.
+
+**Recommendation:** **P2** — add one sentence to the Phase 2 plan stating `ExecutionContext` is intentionally deferred to Phase 3 (when cross-agent context propagation becomes real), so the omission reads as a decision, not a gap.
+
+## 5. DeterministicOrchestrator
+
+**Finding:** Same pattern as `ExecutionContext` — no such class exists in my plan. `AgenticLoopService` remains the de facto orchestrator (still calls `RouterService`, then the new `RoutingPlanValidator`, then `ContextBuilder`, then runs its own loop). "Deterministic orchestration" in this Phase 2 is more precisely "deterministic *validation and context injection*" — not an independent orchestrating component.
+
+**Assessment:** Correct to avoid — a `DeterministicOrchestrator` class with exactly one caller, one strategy branch, and no dispatch decision to make would be unnecessary abstraction today (fails objective #3 to avoid this exact thing).
+
+**Risk:** But there's a real cost to the omission: `AgenticLoopService` already mixes HTTP-response shaping, direct Anthropic client calls, and loop control. Phase 2 adds routing-pipeline consumption into the same class without carving out a seam. When Phase 3 needs a genuine multi-agent orchestrator, extracting it from an even-more-entangled `AgenticLoopService` is a larger, riskier refactor than if a thin seam existed now.
+
+**Improvement:** Introduce a small **package-private method or helper** (not a public class, not named "Orchestrator") inside `AgenticLoopService` that encapsulates the "classify → validate → build context" sequence as one call. This gives Phase 3 a natural extraction point without adding a premature abstraction now.
+
+**Recommendation:** **P1** — worth doing in WP5 as a structuring choice, at near-zero cost, specifically to de-risk the Phase 3 handoff.
+
+## 6. RoutingDecision evolution
+
+**Risk (the most material P0 in this review):** `RouterResponse` (LLM path) and `RoutingDecision` (`ToolRouter` fallback path) have **different shapes** — `RouterResponse` has `skills` (list) and `intent`; `RoutingDecision` has `skill` (singular) and no `intent` field at all. My Phase 2 plan specified `RoutingPlanValidator` as consuming "a `RouterResponse`" without ever confirming whether `RouterService.fromFallback()` already adapts a `RoutingDecision` into a `RouterResponse` shape, or whether `RouterService.classify()`'s return type differs by path. The discovery report flagged this exact question as **Needs Verification** and it was never closed.
+
+**Gap:** If no such adapter exists today, `RoutingPlanValidator` as specified in WP3 cannot be built as a single-input-type class — it needs either a sealed interface over both types or an explicit normalization step, which isn't in the WBS or the effort estimate at all.
+
+**Improvement (short-term):** Verify `RouterService.java`'s actual return type end-to-end before Gate 1. If unadapted, add a **WP0.5 — Normalize routing output shape** predecessor to WP3.
+
+**Improvement (structural, recommended):** Retire `RoutingDecision` as a distinct type — have `ToolRouter.classify()` construct and return a `RouterResponse` directly (with `intent="fallback"`, `skills=List.of(skill)`, appropriately low `confidence`). This removes the shape-mismatch risk permanently and is a small, contained change late in Phase 2 rather than a deferred landmine for Phase 3, when `primaryAgent`/`secondaryAgents`/`contexts` get added to whichever type turns out to be canonical.
+
+**Recommendation:** **P0** — verify current behavior before any implementation starts; treat as a blocking unknown, not an assumption. **P1** — the `RoutingDecision`-retirement consolidation itself.
+
+---
+
+## Summary Against Review Objectives
+
+| Objective | Verdict |
+|---|---|
+| Architectural correctness | Sound in structure (additive, decoupled, reversible), but rests on one unverified assumption (RouterResponse/RoutingDecision shape) that could invalidate WP3 as scoped |
+| Excessive complexity | None found — plan correctly stayed minimal |
+| Unnecessary abstractions | None added; `ExecutionContext`/`DeterministicOrchestrator` correctly omitted, though the omission wasn't documented as a decision |
+| Reuse of existing code | Strong — `RouterService`, `ToolRouter`, `ToolRegistry`, `ContextBuilder`, `SkillRegistry`, `ModeRegistry` all reused, none rewritten |
+| Migration compatibility | Good at the class level; weak at the cross-document level (Phase-2 scope conflicts with the Migration Plan's own Phase-2 definition) |
+| Deterministic orchestration goal | Partially met — tool/skill/mode resolution becomes deterministic and validated; agent-level dispatch remains entirely undelivered until Phase 3, which is fine as long as that's communicated, not assumed |
+
+## Findings Table
+
+| # | Area | Severity | Finding |
+|---|---|---|---|
+| 1 | SkillRegistry activation | **P0** | Unfiltered registry mixes HR runtime skills with unrelated meta-discovery-agent skills — must scope/filter before WP1 ships |
+| 2 | RoutingDecision evolution | **P0** | `RouterResponse` vs `RoutingDecision` shape mismatch is unverified; blocks WP3 as currently specified |
+| 3 | AgentRegistry | P1 | Phase-2 scope conflicts with the Migration Plan's own Phase-2 definition — reconcile naming |
+| 4 | ExecutionPlan | P1 | Missing routing-source provenance field, needed for later escalation/debugging logic |
+| 5 | DeterministicOrchestrator | P1 | No extraction seam in `AgenticLoopService`; add a thin internal helper now to de-risk the Phase 3 handoff |
+| 6 | RoutingDecision evolution (consolidation) | P1 | Retire `RoutingDecision` as a separate type in favor of a single `RouterResponse` shape |
+| 7 | AgentRegistry | P2 | Add a stub `primaryAgent` field to `ExecutionPlan` for forward compatibility |
+| 8 | ExecutionContext | P2 | Document the omission as an intentional Phase-3 deferral rather than leaving it silent |
+
+## Go / No-Go Recommendation
+
+**Conditional GO.** The plan's structure, reuse strategy, and rollback story are sound and low-risk. But it should **not** start implementation (WP1) until the two P0s are closed:
+
+1. Confirm and design the HR-skill vs. meta-skill boundary for `SkillRegistry` (Finding #1).
+2. Verify `RouterService`'s actual return-type behavior across the LLM/fallback paths, and add a normalization work package if the assumption doesn't hold (Finding #2).
+
+Both are design-level fixes, not implementation surprises — resolving them costs a design review, not rework. Once closed, proceed with WP1–WP6 as scoped, folding in the P1 items (phase-name reconciliation, `ExecutionPlan` provenance field, orchestration seam, `RoutingDecision` retirement) opportunistically during the same window rather than as separate follow-up work, since all four touch the same classes WP1–WP5 already modify.

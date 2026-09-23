@@ -26,6 +26,19 @@ class DefinitionSourceTest {
   }
 
   @Test
+  void agentDefinitionSourceCachesAfterFirstLoad() throws Exception {
+    // WP1 Architecture Review Must Fix #6: knownNames() must not re-scan disk on every call.
+    Path dir = Files.createTempDirectory("agents-cache-dir");
+    Files.writeString(dir.resolve("claude.agent.md"), "content");
+    AgentDefinitionSource source = new AgentDefinitionSource(new AppProperties(null), propertiesWithAgentsPath(dir));
+
+    assertEquals(Set.of("claude"), source.knownNames());
+    Files.writeString(dir.resolve("routing.agent.md"), "content");
+
+    assertEquals(Set.of("claude"), source.knownNames());
+  }
+
+  @Test
   void agentDefinitionSourceFailsSafeOnMissingDirectory() {
     AgentDefinitionSource source =
         new AgentDefinitionSource(new AppProperties(null), propertiesWithAgentsPath(Path.of("does-not-exist")));
@@ -45,6 +58,19 @@ class DefinitionSourceTest {
   }
 
   @Test
+  void modeDefinitionSourceCachesAfterFirstLoad() throws Exception {
+    // WP1 Architecture Review Must Fix #6: knownNames() must not re-scan disk on every call.
+    Path dir = Files.createTempDirectory("modes-cache-dir");
+    Files.writeString(dir.resolve("execution-mode.md"), "content");
+    ModeDefinitionSource source = new ModeDefinitionSource(new AppProperties(null), propertiesWithModesPath(dir));
+
+    assertEquals(Set.of("execution-mode"), source.knownNames());
+    Files.writeString(dir.resolve("review-mode.md"), "content");
+
+    assertEquals(Set.of("execution-mode"), source.knownNames());
+  }
+
+  @Test
   void skillDefinitionSourceListsSubdirectoriesOnly() throws Exception {
     Path dir = Files.createTempDirectory("skills-dir");
     Files.createDirectory(dir.resolve("employee-search"));
@@ -57,6 +83,19 @@ class DefinitionSourceTest {
     assertTrue(names.contains("employee-search"));
     assertTrue(names.contains("manager-insights"));
     assertEquals(2, names.size());
+  }
+
+  @Test
+  void skillDefinitionSourceCachesAfterFirstLoad() throws Exception {
+    // WP1 Architecture Review Must Fix #6: knownNames() must not re-scan disk on every call.
+    Path dir = Files.createTempDirectory("skills-cache-dir");
+    Files.createDirectory(dir.resolve("employee-search"));
+    SkillDefinitionSource source = new SkillDefinitionSource(new AppProperties(null), propertiesWithSkillsPath(dir));
+
+    assertEquals(Set.of("employee-search"), source.knownNames());
+    Files.createDirectory(dir.resolve("manager-insights"));
+
+    assertEquals(Set.of("employee-search"), source.knownNames());
   }
 
   private ClaudeProperties propertiesWithAgentsPath(Path path) {
@@ -72,6 +111,6 @@ class DefinitionSourceTest {
   }
 
   private ClaudeProperties withRouter(ClaudeProperties.Router router) {
-    return new ClaudeProperties(null, null, null, null, null, null, null, null, router);
+    return new ClaudeProperties(null, null, null, null, null, null, null, null, router, null);
   }
 }

@@ -20,7 +20,7 @@ class ContextLoaderTest {
 
     ClaudeProperties properties =
         new ClaudeProperties(
-            null, null, null, dir.toString(), null, null, new ClaudeProperties.OrgRules(false), null, null);
+            null, null, null, dir.toString(), null, null, new ClaudeProperties.OrgRules(false), null, null, null);
     ContextLoader loader = new ContextLoader(properties, new AppProperties(null));
 
     assertEquals("", loader.getOrgRules());
@@ -34,7 +34,7 @@ class ContextLoaderTest {
 
     ClaudeProperties properties =
         new ClaudeProperties(
-            null, null, null, dir.toString(), null, null, new ClaudeProperties.OrgRules(true), null, null);
+            null, null, null, dir.toString(), null, null, new ClaudeProperties.OrgRules(true), null, null, null);
     ContextLoader loader = new ContextLoader(properties, new AppProperties(null));
 
     String result = loader.getOrgRules();
@@ -49,7 +49,7 @@ class ContextLoaderTest {
 
     ClaudeProperties properties =
         new ClaudeProperties(
-            null, null, null, file.toString(), null, null, new ClaudeProperties.OrgRules(true), null, null);
+            null, null, null, file.toString(), null, null, new ClaudeProperties.OrgRules(true), null, null, null);
     ContextLoader loader = new ContextLoader(properties, new AppProperties(null));
 
     assertTrue(loader.getOrgRules().contains("file-rule"));

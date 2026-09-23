@@ -9,7 +9,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.northstar.employee.config.ClaudeProperties;
 import com.northstar.employee.config.ContextLoader;
-import com.northstar.employee.model.RoutingDecision;
 import com.northstar.employee.tool.RawRoutingOutput;
 import com.northstar.employee.tool.RouterResponse;
 import com.northstar.employee.tool.RoutingValidator;
@@ -146,33 +145,35 @@ public class IntentRouterService {
   }
 
   /**
-   * Adapts {@link ToolRouter}'s singular-skill {@link RoutingDecision} into the plural {@code
-   * skills}/{@code tools} shape {@link RawRoutingOutput} expects. Preserves the existing quirk
+   * Adapts {@link ToolRouter}'s {@link RouterResponse} (WP2: {@code ToolRouter.classify()} now
+   * returns the same canonical type as the LLM path, retiring the singular-skill {@code
+   * RoutingDecision} shape) into the {@link RawRoutingOutput} shape this class's LLM path also
+   * produces, so both feed {@link RoutingValidator} identically. Preserves the existing quirk
    * (Sanity Review Finding F1) where the fallback's single skill name is reused as both {@code
-   * intent} and the sole entry of {@code skills}, exactly as the original {@code RouterService}
-   * did.
+   * intent} and the sole entry of {@code skills}.
    */
   private RawRoutingOutput fromFallback(String prompt) {
-    RoutingDecision decision = fallback.classify(prompt);
-    List<String> tools = new ArrayList<>();
-    decision.tools().forEach(t -> tools.add(t.getName()));
-    List<String> skills = toSkillsList(decision.skill());
+    RouterResponse response = fallback.classify(prompt);
 
     return new RawRoutingOutput(
-        decision.skill(),
+        response.intent(),
         "",
         List.of(),
-        skills,
-        tools,
-        decision.mode(),
+        response.skills(),
+        response.tools(),
+        response.mode(),
         List.of(),
-        decision.confidence(),
+        response.confidence(),
         Map.of(),
         "fallback-keyword",
         "fallback");
   }
 
-  /** Explicit null-guard for {@code decision.skill()} (Sanity Review Finding F1). */
+  /**
+   * Explicit null-guard for wrapping a single skill name into a list (Sanity Review Finding F1).
+   * No longer called by {@link #fromFallback(String)} as of WP2 ({@code ToolRouter} builds this
+   * list itself now) — retained as a tested utility.
+   */
   static List<String> toSkillsList(String skill) {
     return skill == null ? List.of() : List.of(skill);
   }

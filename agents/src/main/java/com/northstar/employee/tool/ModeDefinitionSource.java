@@ -21,6 +21,12 @@ public class ModeDefinitionSource implements DefinitionSource {
   private final AppProperties appProperties;
   private final ClaudeProperties claudeProperties;
 
+  // Architecture Review Must Fix #6: RoutingValidator calls knownNames() on every classification;
+  // cache the result after first load instead of re-scanning the directory each time. Lazily
+  // populated (not @PostConstruct) so it also caches correctly for tests that construct this bean
+  // directly with `new`.
+  private volatile Set<String> cache;
+
   public ModeDefinitionSource(AppProperties appProperties, ClaudeProperties claudeProperties) {
     this.appProperties = appProperties;
     this.claudeProperties = claudeProperties;
@@ -28,6 +34,20 @@ public class ModeDefinitionSource implements DefinitionSource {
 
   @Override
   public Set<String> knownNames() {
+    Set<String> loaded = cache;
+    if (loaded == null) {
+      synchronized (this) {
+        loaded = cache;
+        if (loaded == null) {
+          loaded = load();
+          cache = loaded;
+        }
+      }
+    }
+    return loaded;
+  }
+
+  private Set<String> load() {
     Path dir = appProperties.repoRootPath().resolve(claudeProperties.router().modesPath());
     if (!Files.isDirectory(dir)) {
       log.warn("Mode definitions directory not found: {}", dir);

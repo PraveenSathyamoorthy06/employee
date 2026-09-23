@@ -40,20 +40,22 @@ class ClaudePropertiesTest {
   @Test
   void routerModelDefaultsToLegacyEnvVarOrHardcodedFallbackWhenUnset() {
     String expected = System.getenv().getOrDefault("CLAUDE_MODEL", "claude-opus-5");
-    ClaudeProperties properties = new ClaudeProperties(null, null, null, null, null, null, null, null, null);
+    ClaudeProperties properties =
+        new ClaudeProperties(null, null, null, null, null, null, null, null, null, null);
     assertEquals(expected, properties.routerModel());
   }
 
   @Test
   void routerModelExplicitOverrideWins() {
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, "claude-sonnet-5", null, null, null, null, null, null);
+        new ClaudeProperties(null, null, "claude-sonnet-5", null, null, null, null, null, null, null);
     assertTrue(properties.routerModel().equals("claude-sonnet-5"));
   }
 
   @Test
   void validationDefaultsToEnabledWarnOnlyWhenUnset() {
-    ClaudeProperties properties = new ClaudeProperties(null, null, null, null, null, null, null, null, null);
+    ClaudeProperties properties =
+        new ClaudeProperties(null, null, null, null, null, null, null, null, null, null);
     assertTrue(properties.validation().enabled());
     assertEquals("warn-only", properties.validation().mode());
   }
@@ -70,7 +72,8 @@ class ClaudePropertiesTest {
 
   @Test
   void routerDefaultsPreserveHardcodedPreP1Values() {
-    ClaudeProperties properties = new ClaudeProperties(null, null, null, null, null, null, null, null, null);
+    ClaudeProperties properties =
+        new ClaudeProperties(null, null, null, null, null, null, null, null, null, null);
     assertEquals("../.claude/prompts/intent-router-system.txt", properties.router().promptPath());
     assertEquals("../.claude/agents", properties.router().agentsPath());
     assertEquals("../.claude/modes", properties.router().modesPath());

@@ -27,6 +27,7 @@ class ContextBuilderTest {
             "employee-ai-v1",
             null,
             null,
+            null,
             null);
 
     ContextBuilder builder =
@@ -59,6 +60,7 @@ class ContextBuilderTest {
             "employee-ai-v1",
             null,
             null,
+            null,
             null);
 
     ContextBuilder builder =
@@ -87,7 +89,7 @@ class ContextBuilderTest {
   @Test
   void defaultRulesVersionIsAppliedWhenMissing() {
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null, null, null, null, null);
+        new ClaudeProperties(null, null, null, null, null, null, null, null, null, null);
 
     assertEquals("employee-ai-v1", properties.rulesVersion());
   }

@@ -43,7 +43,7 @@ class ConfidencePolicyTest {
   private ConfidencePolicy policyWithThreshold(double threshold) {
     ClaudeProperties.Router router = new ClaudeProperties.Router(null, null, null, null, threshold);
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null, null, null, null, router);
+        new ClaudeProperties(null, null, null, null, null, null, null, null, router, null);
     return new ConfidencePolicy(properties);
   }
 

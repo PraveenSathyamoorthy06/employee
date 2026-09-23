@@ -1,0 +1,68 @@
+# Phase 2 Design — Critical Review
+
+Grounding check against real code just surfaced the design's most serious defect before going further: `AgenticLoopService.generateReply(String prompt, String selectedDepartment)` — the exact method [PrimaryAgentExecutor.java] was designed to call — already does its own `intentRouterService.classify(prompt)` (line 125) and its own `contextBuilder.buildContext(...)` (line 128) internally, using a `ConfidencePolicy` component the design never accounted for. That changes several findings below from theoretical to confirmed.
+
+## Findings
+
+**F1 — [CRITICAL] Double-routing / dead-plan defect: `DeterministicOrchestrator`'s `ExecutionPlan` is computed and then silently discarded**
+`DeterministicOrchestratorImpl` calls `RouterService.classify()` → `RoutingPlanValidator.validate()` → produces `ExecutionPlan`, then hands off to `PrimaryAgentExecutor.execute()`, which calls `AgenticLoopService.generateReply(prompt, department)`. That method re-runs `intentRouterService.classify(prompt)` itself (a second live Anthropic call), rebuilds system context from *its own* routing result, and applies `ConfidencePolicy.shouldNarrowTools()` independently. The orchestrator's validated `ExecutionPlan` never reaches the loop — it is pure dead computation. Two Anthropic calls happen per request, and if the two `classify()` calls disagree (non-zero probability — LLM router, not deterministic), the orchestrator reports one plan while the loop executes a different one.
+- **Severity: P0 — Must Fix.** This isn't a style issue; the design fails its own stated purpose (deterministic orchestration) while doubling per-request LLM cost.
+- **Recommendation:** `AgenticLoopService.generateReply` must be split: extract its lines 125–157 (classify → build context → confidence policy) into the orchestrator/validator path, and give it (or a new overload) a signature that accepts a pre-built `systemContext` + `RouterResponse`/`ExecutionPlan`, e.g. `generateReply(prompt, department, systemContext, routerResponse)`. This is the one place where "reuse existing code" requires an actual (small, additive) signature change to `AgenticLoopService`, not just a wrapper — the design under-specified this as a pure wrap, and it isn't one.
+
+**F2 — [HIGH] `ConfidencePolicy` is an unacknowledged duplicate of `RoutingPlanValidator`'s confidence handling**
+The design gives `RoutingPlanValidator` a `belowConfidenceThreshold` flag and its own "low-confidence policy" (sequence diagram 6b/6c), but the codebase already has a `ConfidencePolicy` component doing exactly this (`confidencePolicy.shouldNarrowTools(routerResponse)`) inside `AgenticLoopService`. Two independent confidence-threshold implementations, unsynchronized, is the same class of defect ADR-0001 already flagged for model selection (`ClaudeProperties.model` vs. `RouterService`'s env var).
+- **Severity: P1 — Should Fix.**
+- **Recommendation:** `RoutingPlanValidator` should delegate to (or absorb) the existing `ConfidencePolicy` rather than reimplement threshold logic. Confirm `ConfidencePolicy`'s current threshold constant and single-source it.
+
+**F3 — SRP violation in `DeterministicOrchestratorImpl`: it aggregates orchestration *and* implicitly owns HTTP-shape translation**
+`orchestrate(prompt, department) → AgentReplyResponse` makes the orchestrator responsible for producing the controller's exact response DTO, coupling an internal coordination class to an external API contract. Low real risk today (one controller, one shape) but is the seam most likely to crack under Phase 3, when `secondaryAgents` becomes non-empty and results must be merged from multiple `AgentExecutionResult`s into one `AgentReplyResponse` — that merge policy has no owner in this design.
+- **Severity: P1 — Should Fix.**
+- **Recommendation:** Introduce a thin `AgentReplyResponseAssembler` (or a static factory on `AgentReplyResponse`) that converts `List<AgentExecutionResult>` → `AgentReplyResponse`, keeping `DeterministicOrchestratorImpl` a pure coordinator. Cheap now, load-bearing in Phase 3.
+
+**F4 — OCP: adding a new agent/skill still requires code changes in `RoutingPlanValidator`'s default-resolution logic**
+The design's fallback policy ("defaults to `northstar-hr-assistant` if unset") and registry-miss handling (6c) are described as validator logic, not data. If defaults are hardcoded in `RoutingPlanValidatorImpl` rather than sourced from registry metadata (e.g., an `AgentDefinition.isDefault` flag or a designated default `SkillDefinition`), every new HR skill/agent requires touching validator code — the registries exist specifically to avoid that.
+- **Severity: P1 — Should Fix.**
+- **Recommendation:** Model "default skill" / "default agent" as data on `AgentDefinition`/`SkillDefinition` (or a single `registry.defaults.yml`), not as validator branches. Closes the OCP gap and keeps `.claude/*` as the actual source of truth, matching the repo's stated philosophy.
+
+**F5 — Dead abstraction risk (repeat of ADR-0001's pattern): `secondaryAgents` and `priorResults` have no producer in Phase 2**
+`ExecutionPlan.secondaryAgents` and `ExecutionContext.priorResults` are documented as "empty in practice" and exist only "for Phase 3-shape stability." That is precisely the reasoning ADR-0001 rejected for `ModeRegistry`/`SkillRegistry` before quarantining them — unused capability shipped ahead of its consumer. The risk is smaller here (these are fields on records the orchestrator itself owns, not whole unreferenced classes), but it's the same anti-pattern in miniature.
+- **Severity: P2 — Optional.**
+- **Recommendation:** Acceptable to keep *if* Phase 3 scoping is imminent (per the user's own focus-area list, it is) — but add the same explicit marker ADR-0001 uses (`// Phase 3: populated once multi-agent skills exist`) rather than leaving it implicit, so a future reader doesn't need to re-derive why an always-empty list exists.
+
+**F6 — No circular dependency in the class graph, but a *behavioral* cycle exists via F1**
+Structurally: `orchestration → registry`, `orchestration → service`, no back-edges — confirmed acyclic. However, F1's double-classify creates a *runtime* cycle in effect: orchestrator computes a plan, hands to executor, executor's callee recomputes an equivalent plan and may act on a different one. This is not a compile-time cycle but should be treated as the same severity class, since it defeats the acyclic design's purpose.
+- **Severity: P0 — tracked as part of F1, not separately.**
+
+**F7 — Spring Boot integration: registry `@PostConstruct` load ordering is unspecified**
+`RoutingPlanValidatorImpl` depends on `AgentRegistry`/`SkillRegistry`/`ModeRegistry` being populated before first use. Each registry's own `@PostConstruct load()` is independent (same pattern as `ToolRegistry` today, which is fine for that class since it discovers `@Component` tool beans via Spring's own lifecycle, not file I/O with failure modes). Here, file-parse failures (malformed frontmatter, missing directory) during `@PostConstruct` need a defined behavior — fail app startup, or degrade to empty registry + log warning. `ContextLoader.getOrgRules()`'s already-known swallowed-`IOException` bug (Phase 0 finding) is exactly the failure mode this must not repeat.
+- **Severity: P1 — Should Fix.**
+- **Recommendation:** Registries should fail loudly on `@PostConstruct` (throw, preventing app startup with a broken registry) rather than silently degrading — the opposite of `ContextLoader`'s current bug, and cheap to specify now.
+
+**F8 — Backward compatibility: `RoutingDecision` deprecation is safe; `AgenticLoopService` signature change (from F1) is not, without an overload**
+Retiring `RoutingDecision` in favor of `RouterResponse` (§4 of the design) is low-risk since ADR-0001 already confirmed zero call sites elsewhere. But F1's required fix to `AgenticLoopService.generateReply` changes a method with a real call site (`OrganizationController`, streaming path). This must be an added overload, not a signature change to the existing method, or `OrganizationController`'s direct (non-orchestrated) path breaks.
+- **Severity: P0 — Must Fix (implementation constraint on F1's fix).**
+- **Recommendation:** Keep `generateReply(prompt, department)` exactly as-is for any caller that still wants the "do everything" behavior (useful during incremental rollout — controller can flip between calling `AgenticLoopService` directly vs. via `DeterministicOrchestrator` per a feature flag). Add the new overload alongside it; don't touch the original.
+
+**F9 — Testing strategy gap: no test double strategy stated for the Anthropic SDK boundary**
+The design's sequence diagrams show `RouterService`/`AgenticLoopService` making live `AnthropicOkHttpClient` calls. Unit-testing `RoutingPlanValidator` and `DeterministicOrchestratorImpl` is straightforward (pure data-in/data-out, mockable interfaces) — but no test tier is specified for `PrimaryAgentExecutor`'s boundary into `AgenticLoopService`, which is where F1's regression would actually have been caught. This is a testing-strategy gap, not just a design gap.
+- **Severity: P1 — Should Fix.**
+- **Recommendation:** Add one integration-style test that asserts `PrimaryAgentExecutor` passes the orchestrator's `ExecutionPlan`-derived skill/mode into whatever `AgenticLoopService` call it makes, using a mocked Anthropic client — this test would fail immediately against the current design and is the cheapest possible guard against F1 recurring after the fix.
+
+**F10 — Extensibility / Phase 3 readiness: `AgentExecutor` interface has no way to express partial/parallel dispatch**
+`execute(ExecutionContext, agentName)` is synchronous and single-agent by construction. Phase 3 multi-agent dispatch (secondaryAgents) will need either sequential looping over this same interface (fine, no change needed) or parallel dispatch — the interface doesn't preclude either, which is correctly minimal. No fix needed; noted as validated, not a gap.
+- **Severity: N/A — confirms design is adequately future-proofed here.**
+
+## Summary
+
+| # | Finding | Severity |
+|---|---|---|
+| F1 | Orchestrator's `ExecutionPlan` discarded; `AgenticLoopService` re-routes internally | **P0** |
+| F8 | F1's fix must be an overload, not a signature change (compat) | **P0** |
+| F2 | `ConfidencePolicy` duplicated by `RoutingPlanValidator` | P1 |
+| F3 | No response-assembly owner for multi-agent results | P1 |
+| F4 | Default agent/skill hardcoded in validator, not data | P1 |
+| F7 | Registry `@PostConstruct` failure mode unspecified | P1 |
+| F9 | No test tier covers the orchestrator→executor→loop boundary | P1 |
+| F5 | `secondaryAgents`/`priorResults` unused fields (minor ADR-0001 echo) | P2 |
+
+**Go/no-go:** Not ready to implement as written. F1/F8 are blocking — they mean the design's central claim (deterministic orchestration replaces the prompt-driven happy path) doesn't hold against the actual `AgenticLoopService.generateReply` signature. Fix requires one additive overload on `AgenticLoopService` (not a rewrite) plus routing the orchestrator's already-computed `ExecutionPlan` through it. Once F1/F8 are resolved, F2/F3/F4/F7/F9 should be closed before WP implementation starts; F5 can ship as-is with the suggested comment marker.

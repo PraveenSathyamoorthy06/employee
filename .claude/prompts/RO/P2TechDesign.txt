@@ -1,0 +1,278 @@
+One scope note before the design: this set of focus areas (`AgentRegistry`, `ExecutionContext`, `AgentExecutionResult`, `DeterministicOrchestrator`) is the full Migration Plan's Phase 2, not the narrower "routing validation only" cut I scoped in the last plan — treating that as the now-approved scope. I'm folding in the two P0 fixes from the review directly into the design: `SkillRegistry` is domain-filtered by construction, and `RoutingDecision` is retired in favor of a single `RouterResponse` shape.
+
+# Phase 2 Technical Design — Deterministic Orchestration Layer
+
+## 1. Package Structure
+
+```
+com.northstar.employee
+├── controller/                         [UNCHANGED] OrganizationController, AgentStreamController, AnthropicController
+├── service/                            [UNCHANGED] AgenticLoopService, RouterService, MemorySummarizer, OrganizationDataService
+├── orchestration/                      [NEW]
+│   ├── DeterministicOrchestrator.java      (interface)
+│   ├── DeterministicOrchestratorImpl.java
+│   ├── RoutingPlanValidator.java            (interface)
+│   ├── RoutingPlanValidatorImpl.java
+│   ├── AgentExecutor.java                   (interface)
+│   └── PrimaryAgentExecutor.java             (impl — wraps existing AgenticLoopService loop)
+├── registry/                           [NEW]
+│   ├── AgentRegistry.java                   (interface)
+│   ├── AgentRegistryImpl.java                (parses .claude/agents/*.agent.md)
+│   ├── SkillRegistry.java                   [MOVED + repaired from tool/, domain-filtered]
+│   ├── SkillRegistryImpl.java
+│   ├── ModeRegistry.java                    [MOVED + repaired from tool/]
+│   └── ModeRegistryImpl.java
+├── model/
+│   ├── (existing: AgentReplyRequest, AgentReplyResponse, AgentStreamEvent, ResearchContext, StructuredFinding, ...)
+│   └── [NEW] AgentDefinition, SkillDefinition*, ModeDefinition*, ExecutionPlan, ExecutionContext,
+│             AgentExecutionResult, RoutingSource
+│             (*SkillDefinition/ModeDefinition already exist — reused as-is, unchanged shape)
+├── tool/
+│   ├── Tool.java, ToolResult.java, ToolRegistry.java              [UNCHANGED]
+│   ├── ToolRouter.java                                             [MODIFIED — returns RouterResponse, not RoutingDecision]
+│   ├── RouterResponse.java                                         [EXTENDED — canonical routing output type]
+│   ├── RoutingDecision.java                                        [DEPRECATED — retired, see §4]
+│   └── impl/ (SearchEmployeeTool, GetDepartmentInfoTool, GetOpenPositionTool)  [UNCHANGED]
+├── config/ (ClaudeProperties, ContextBuilder, ContextLoader, GlobalExceptionHandler, ...) [ContextBuilder extended only]
+├── enums/                              [UNCHANGED]
+└── filter/                             [UNCHANGED]
+```
+
+`registry/` is new and houses every "load `.claude/*` definitions into a typed model" component, separating that concern from `tool/` (which now holds only `Tool`-execution machinery). `orchestration/` is new and is the only layer permitted to depend on both `registry/` and `service/` — this boundary is intentional (see §5).
+
+## 2. Domain Models
+
+All are immutable records; no behavior beyond validation invariants already used elsewhere in the codebase (e.g. `AgentReplyRequest`'s blank-check pattern).
+
+**`AgentDefinition`** *(new — parsed from `.claude/agents/*.agent.md` frontmatter)*
+```
+name: String                  // matches real frontmatter "name:" — no "-agent" suffix (fixes catalog mismatch)
+owner: String
+priority: int
+purpose: String
+delegatesTo: List<String>     // agent names this agent may hand off to
+handoffFrom: List<String>
+allowedTools: List<String>
+routingBoundaryAccepts: List<String>
+routingBoundaryRejects: List<String>
+```
+
+**`ExecutionPlan`** *(new — output of `RoutingPlanValidator`)*
+```
+intent: String
+primaryAgent: String                  // resolved against AgentRegistry; defaults to "northstar-hr-assistant" if unset
+secondaryAgents: List<String>         // empty in Phase 2 in practice — no HR skill maps to >1 agent yet; field exists for Phase-3-shape stability
+resolvedSkillName: String
+resolvedModeName: String
+toolNames: List<String>
+confidence: double
+source: RoutingSource                 // LLM_ROUTER | KEYWORD_FALLBACK
+belowConfidenceThreshold: boolean
+```
+
+**`ExecutionContext`** *(new — request-scoped state, distinct from the routing decision)*
+```
+requestId: String                     // generated per HTTP call, threaded into logs/final-context-*.txt naming
+originalPrompt: String
+selectedDepartment: String
+executionPlan: ExecutionPlan
+priorResults: List<AgentExecutionResult>   // accumulates as agents run; empty until secondaryAgents is non-empty (Phase 3)
+createdAt: Instant
+```
+Justification for introducing this now (reversing the P2 deferral from the prior review): once `DeterministicOrchestrator` exists as a real dispatch point — even dispatching to a single agent today — it needs one object to thread through `AgentExecutor` calls that is *not* the routing decision itself. Without it, `AgentExecutor.execute(...)` would need an ever-growing parameter list. This is the one abstraction that earns its place under the expanded scope; it remains a plain data carrier, not a service.
+
+**`AgentExecutionResult`** *(new — output of `AgentExecutor.execute(...)`)*
+```
+agentName: String
+skillName: String
+success: boolean
+replyText: String                     // nullable if !success
+toolCallsMade: List<String>
+durationMs: long
+error: String                         // nullable
+```
+Deliberately not reusing `StructuredFinding` (existing model) — that type belongs to the architecture-discovery agent-team's checkpoint format (Findings/Evidence/Risks/Recommendations), a different domain than an HR-runtime agent's reply. Reusing it would conflate two unrelated concerns for a superficial field-count match.
+
+**`RoutingSource`** *(new enum)* — `LLM_ROUTER`, `KEYWORD_FALLBACK`.
+
+## 3. Interfaces
+
+```
+interface AgentRegistry {
+    Optional<AgentDefinition> findByName(String name);
+    List<AgentDefinition> findAll();
+    boolean exists(String name);
+}
+
+interface SkillRegistry {
+    Optional<SkillDefinition> findByName(String name);      // domain-filtered: HR skills only, see §5
+    List<SkillDefinition> findAll();
+}
+
+interface ModeRegistry {
+    Optional<ModeDefinition> findByName(String name);
+    List<ModeDefinition> findAll();
+}
+
+interface RoutingPlanValidator {
+    ExecutionPlan validate(RouterResponse routerResponse);
+}
+
+interface AgentExecutor {
+    AgentExecutionResult execute(ExecutionContext context, String agentName);
+}
+
+interface DeterministicOrchestrator {
+    AgentReplyResponse orchestrate(String prompt, String selectedDepartment);
+}
+```
+
+No interface exposes registry-loading lifecycle (`load()`, `refresh()`) — that stays an implementation detail (`@PostConstruct` in each `*Impl`), consistent with how `ToolRegistry` already hides its Spring-bean discovery mechanics behind a narrow public surface.
+
+## 4. RoutingDecision Retirement (resolves review Finding #6)
+
+`ToolRouter.classify(prompt)` currently returns `RoutingDecision` (singular `skill`, no `intent`). Design change: `ToolRouter.classify(...)` now constructs and returns a `RouterResponse` directly — `intent="fallback-keyword-match"`, `skills=List.of(matchedSkill)`, `source` populated by the caller (`RouterService.fromFallback()` sets `RoutingSource.KEYWORD_FALLBACK`). `RoutingDecision.java` is marked `@Deprecated` (kept, not deleted — same quarantine pattern ADR-0001 already established for `ModeRegistry`/`SkillRegistry`, applied consistently here). This makes `RouterService.classify()` return exactly one type on every path, which is what `RoutingPlanValidator` requires as its single input type — closing the P0 gap from the prior review without adding a sealed-interface abstraction.
+
+## 5. Component Relationships
+
+```mermaid
+classDiagram
+    class OrganizationController
+    class DeterministicOrchestrator {
+        <<interface>>
+        +orchestrate(prompt, department) AgentReplyResponse
+    }
+    class DeterministicOrchestratorImpl
+    class RoutingPlanValidator {
+        <<interface>>
+        +validate(RouterResponse) ExecutionPlan
+    }
+    class AgentExecutor {
+        <<interface>>
+        +execute(ExecutionContext, agentName) AgentExecutionResult
+    }
+    class PrimaryAgentExecutor
+    class AgentRegistry { <<interface>> }
+    class SkillRegistry { <<interface>> }
+    class ModeRegistry { <<interface>> }
+    class RouterService
+    class ToolRouter
+    class ContextBuilder
+    class AgenticLoopService
+    class ToolRegistry
+
+    OrganizationController --> DeterministicOrchestrator
+    DeterministicOrchestrator <|.. DeterministicOrchestratorImpl
+    DeterministicOrchestratorImpl --> RouterService : classify(prompt)
+    DeterministicOrchestratorImpl --> RoutingPlanValidator
+    DeterministicOrchestratorImpl --> AgentExecutor
+    RoutingPlanValidator <|.. RoutingPlanValidatorImpl
+    RoutingPlanValidatorImpl --> AgentRegistry
+    RoutingPlanValidatorImpl --> SkillRegistry
+    RoutingPlanValidatorImpl --> ModeRegistry
+    AgentExecutor <|.. PrimaryAgentExecutor
+    PrimaryAgentExecutor --> ContextBuilder
+    PrimaryAgentExecutor --> AgenticLoopService : delegates reply-loop execution
+    RouterService --> ToolRouter : fallback
+    AgenticLoopService --> ToolRegistry
+```
+
+**Boundary rule:** `registry/*` depends on nothing in `orchestration/` or `service/` (pure `.claude/*` file readers → typed models). `orchestration/*` depends on `registry/*` and `service/RouterService` but `service/AgenticLoopService` is called only from `PrimaryAgentExecutor`, never directly from `DeterministicOrchestratorImpl` — this keeps the Anthropic-loop mechanics encapsulated exactly where they already live, satisfying "reuse existing code" without `AgenticLoopService` needing to know about `ExecutionPlan`/`ExecutionContext` at all; `PrimaryAgentExecutor` is the sole adapter between the two worlds.
+
+## 6. Sequence Diagrams
+
+**6a. Primary flow — single agent, LLM router succeeds**
+
+```mermaid
+sequenceDiagram
+    participant C as OrganizationController
+    participant O as DeterministicOrchestratorImpl
+    participant R as RouterService
+    participant V as RoutingPlanValidatorImpl
+    participant AR as AgentRegistry
+    participant SR as SkillRegistry
+    participant MR as ModeRegistry
+    participant AE as PrimaryAgentExecutor
+    participant CB as ContextBuilder
+    participant AL as AgenticLoopService
+
+    C->>O: orchestrate(prompt, department)
+    O->>R: classify(prompt)
+    R-->>O: RouterResponse{intent, mode, skills, tools, confidence=0.86, source=LLM_ROUTER}
+    O->>V: validate(routerResponse)
+    V->>AR: findByName(defaultAgent)
+    V->>SR: findByName(resolvedSkill)
+    V->>MR: findByName(resolvedMode)
+    V-->>O: ExecutionPlan{primaryAgent, resolvedSkill, resolvedMode, tools, source=LLM_ROUTER}
+    O->>AE: execute(ExecutionContext{plan}, primaryAgent)
+    AE->>CB: buildContext(prompt, plan.resolvedSkillName, plan.resolvedModeName)
+    CB-->>AE: systemContext (now includes skill+mode body text)
+    AE->>AL: generateReply(prompt, department, systemContext, tools)  [existing loop, unchanged internals]
+    AL-->>AE: AgentReplyResponse
+    AE-->>O: AgentExecutionResult{success=true, replyText}
+    O-->>C: AgentReplyResponse
+```
+
+**6b. Fallback flow — LLM router fails, keyword classifier engages**
+
+```mermaid
+sequenceDiagram
+    participant O as DeterministicOrchestratorImpl
+    participant R as RouterService
+    participant TR as ToolRouter
+    participant V as RoutingPlanValidatorImpl
+
+    O->>R: classify(prompt)
+    R->>R: Anthropic call throws / unparseable JSON
+    R->>TR: classify(prompt)
+    TR-->>R: RouterResponse{intent="fallback-keyword-match", source=KEYWORD_FALLBACK, confidence=0.4}
+    R-->>O: RouterResponse (same type as 6a — no branching needed downstream)
+    O->>V: validate(routerResponse)
+    V-->>O: ExecutionPlan{belowConfidenceThreshold=true, ...}
+    Note over O: Orchestrator applies the low-confidence policy resolved at Review Gate 1 (§ prior review Risk row 3) — not a silent fail-open
+```
+
+**6c. Unknown skill/mode name — registry miss**
+
+```mermaid
+sequenceDiagram
+    participant V as RoutingPlanValidatorImpl
+    participant SR as SkillRegistry
+    participant MR as ModeRegistry
+
+    V->>SR: findByName("nonexistent-skill")
+    SR-->>V: Optional.empty()
+    Note over V: Applies documented default-skill policy (Gate 1 decision), sets ExecutionPlan.resolvedSkillName = default, logs mismatch distinctly from a confidence-based fallback
+    V->>MR: findByName(resolvedMode)
+    MR-->>V: Optional.of(ModeDefinition) or default mode analogously
+```
+
+## 7. Dependency Graph
+
+```
+AgentReplyRequest / AgentReplyResponse   (existing, unchanged contracts)
+        │
+        ▼
+OrganizationController  ──▶ DeterministicOrchestrator (interface)
+        │                          │
+        │                          ▼
+        │                 DeterministicOrchestratorImpl
+        │                    │        │         │
+        │                    ▼        ▼         ▼
+        │              RouterService  RoutingPlanValidator  AgentExecutor
+        │                    │              │      │  │         │
+        │                    ▼              ▼      ▼  ▼         ▼
+        │                ToolRouter   AgentRegistry SkillRegistry ModeRegistry   PrimaryAgentExecutor
+        │              (RouterResponse                                              │       │
+        │               single shape)                                               ▼       ▼
+        │                                                                     ContextBuilder AgenticLoopService
+        │                                                                          │              │
+        │                                                                          ▼              ▼
+        │                                                                    ContextLoader   ToolRegistry ──▶ Tool impls
+        ▼
+  (HTTP response, unchanged shape)
+```
+
+**Build/compile-order implication:** `registry/` has zero dependencies on `orchestration/` or `service/`, so it can be implemented and unit-tested (WP1/WP2 from the prior WBS) fully independently of `orchestration/`'s classes — this dependency graph is what makes that parallelization safe, not just convenient.
+
+**No cycles:** `orchestration → registry`, `orchestration → service (RouterService, and via PrimaryAgentExecutor only, AgenticLoopService)`, `service → tool → tool.impl`, `config` is a leaf depended on by both `orchestration.PrimaryAgentExecutor` (via `ContextBuilder`) and `service.AgenticLoopService` directly. Nothing in `registry/`, `tool/`, `config/`, or `service/` depends back on `orchestration/` — this one-directional shape is what keeps the rollback story from the prior plan intact (§9 of the previous document): reverting `orchestration/` entirely drops cleanly, since nothing below it references it.

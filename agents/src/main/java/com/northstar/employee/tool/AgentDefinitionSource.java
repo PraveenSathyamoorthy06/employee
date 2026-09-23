@@ -20,6 +20,12 @@ public class AgentDefinitionSource implements DefinitionSource {
   private final AppProperties appProperties;
   private final ClaudeProperties claudeProperties;
 
+  // Architecture Review Must Fix #6: RoutingValidator calls knownNames() on every classification;
+  // cache the result after first load instead of re-scanning the directory each time. Lazily
+  // populated (not @PostConstruct) so it also caches correctly for tests that construct this bean
+  // directly with `new`.
+  private volatile Set<String> cache;
+
   public AgentDefinitionSource(AppProperties appProperties, ClaudeProperties claudeProperties) {
     this.appProperties = appProperties;
     this.claudeProperties = claudeProperties;
@@ -27,6 +33,20 @@ public class AgentDefinitionSource implements DefinitionSource {
 
   @Override
   public Set<String> knownNames() {
+    Set<String> loaded = cache;
+    if (loaded == null) {
+      synchronized (this) {
+        loaded = cache;
+        if (loaded == null) {
+          loaded = load();
+          cache = loaded;
+        }
+      }
+    }
+    return loaded;
+  }
+
+  private Set<String> load() {
     Path dir = appProperties.repoRootPath().resolve(claudeProperties.router().agentsPath());
     if (!Files.isDirectory(dir)) {
       log.warn("Agent definitions directory not found: {}", dir);

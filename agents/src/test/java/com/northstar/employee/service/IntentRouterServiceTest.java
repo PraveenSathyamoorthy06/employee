@@ -117,7 +117,7 @@ class IntentRouterServiceTest {
         new ClaudeProperties.Router(
             "does-not-exist/prompt.txt", agentsDir.toString(), modesDir.toString(), skillsDir.toString(), 0);
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null, null, null, null, router);
+        new ClaudeProperties(null, null, null, null, null, null, null, null, router, null);
     AppProperties appProperties = new AppProperties(null);
 
     ToolRegistry toolRegistry = new ToolRegistry(List.of(new TestTool("search_employee")));
@@ -143,7 +143,7 @@ class IntentRouterServiceTest {
     ClaudeProperties.Router router =
         new ClaudeProperties.Router(null, agentsDir.toString(), modesDir.toString(), skillsDir.toString(), 0);
     ClaudeProperties properties =
-        new ClaudeProperties(null, null, null, null, null, null, null, null, router);
+        new ClaudeProperties(null, null, null, null, null, null, null, null, router, null);
     AppProperties appProperties = new AppProperties(null);
     ToolRegistry toolRegistry = new ToolRegistry(List.of(new TestTool("search_employee")));
 

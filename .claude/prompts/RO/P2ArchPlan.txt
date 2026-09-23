@@ -1,0 +1,177 @@
+# Phase 2 Technical Execution Plan — Deterministic Orchestration Layer
+
+**Source of truth:** [Architecture Discovery Report](#) (this conversation) + [docs/adr/0001-mode-skill-registry-activation.md](docs/adr/0001-mode-skill-registry-activation.md)
+
+**Scope constraint from ADR-0001:** `SkillRegistry`/`ModeRegistry`/`ResearchContext` are quarantined references, not a foundation — `SkillRegistry`'s glob logic (`.claude/skills/*.md`) must be corrected to the real `<name>/SKILL.md` layout before any reuse, and this work must be scoped by the router's actual output contract, not re-derived independently.
+
+---
+
+## 1. Phase 2 Architecture
+
+**Principle:** deterministic orchestration is added *alongside* the existing `RouterService` → `AgenticLoopService` path, not in place of it. `AgenticLoopService` keeps calling the Anthropic client for the reply loop exactly as today; what changes is *what feeds it* — a validated, registry-backed `ExecutionPlan` instead of a raw, unvalidated `RouterResponse`.
+
+```
+                 ┌────────────────────┐
+POST /generate-reply → OrganizationController → AgenticLoopService (UNCHANGED entry point)
+                 └─────────┬──────────┘
+                           │
+                           ▼
+                 RouterService.classify(prompt)        [UNCHANGED — still LLM call #1, still falls back to ToolRouter]
+                           │
+                           ▼  RouterResponse{intent,mode,skills,tools,confidence,reason}
+                           │
+                           ▼
+            ┌──────────────────────────────┐
+            │  NEW: RoutingPlanValidator     │   validates mode against AgentRegistry-backed
+            │  (wraps existing RouterResponse│   enum, validates skill names against SkillRegistry,
+            │   — no schema change yet)      │   applies confidence-threshold policy
+            └──────────────┬────────────────┘
+                           │  ExecutionPlan{resolvedSkill, resolvedMode, toolNames, policy}
+                           ▼
+            ┌──────────────────────────────┐
+            │  NEW: SkillRegistry (repaired)│   loads <name>/SKILL.md, exposes SkillDefinition
+            │  NEW: ModeRegistry (repaired) │   loads .claude/modes/*.md, exposes ModeDefinition
+            └──────────────┬────────────────┘
+                           │
+                           ▼
+                 ContextBuilder.buildContext(...)      [EXTENDED — now also injects resolved
+                           │                             skill body + mode body, not just labels]
+                           ▼
+                 AgenticLoopService (loop, tool dispatch) [UNCHANGED]
+```
+
+**What is explicitly NOT in Phase 2 scope:** the `primaryAgent`/`secondaryAgents`/`contexts` fields, multi-agent dispatch, parallel execution, result aggregation/synthesis. Those require `RouterResponse` schema extension and an `AgentRegistry` for the 12 `.claude/agents/*.agent.md` definitions — that is Phase 3 per the discovery report's migration plan. Phase 2 is deliberately scoped to: *validate and enforce what the router already emits* (skill, mode, tools, confidence), using registries that already exist as code but are unwired.
+
+## 2. Component Diagram
+
+```
+┌─────────────────────┐        ┌──────────────────────┐
+│  OrganizationController │──▶│  AgenticLoopService    │  (unchanged signatures)
+└─────────────────────┘        └───────────┬───────────┘
+                                            │ calls
+                     ┌──────────────────────┼───────────────────────┐
+                     ▼                      ▼                       ▼
+           ┌──────────────────┐   ┌──────────────────────┐  ┌─────────────────┐
+           │  RouterService    │   │ RoutingPlanValidator  │  │  ContextBuilder  │
+           │  (unchanged)      │──▶│  (NEW component)      │─▶│  (extended)      │
+           └────────┬──────────┘   └──────────┬────────────┘  └────────┬─────────┘
+                     │ fallback                │ reads                  │ reads
+                     ▼                         ▼                        ▼
+           ┌──────────────────┐   ┌──────────────────────┐  ┌─────────────────┐
+           │   ToolRouter      │   │  SkillRegistry (repaired,│  │  ModeRegistry    │
+           │  (unchanged)      │   │  de-quarantined)        │  │  (repaired,      │
+           └──────────────────┘   └──────────────────────┘  │  de-quarantined) │
+                                                              └─────────────────┘
+```
+
+`RoutingPlanValidator` is the only genuinely new class. `SkillRegistry`/`ModeRegistry` are existing classes de-quarantined (annotation + bug fix), not rewrites. `ContextBuilder` gets additive methods, not a redesign.
+
+## 3. Class Impact Analysis
+
+| Class | Change type | Detail |
+|---|---|---|
+| `RouterService.java` | **No change** | Continues to produce `RouterResponse` exactly as today. Extending its schema is out of Phase 2 scope (Phase 3 concern per migration plan). |
+| `ToolRouter.java` | **No change** | Remains the fallback classifier inside `RouterService`. |
+| `RouterResponse.java` | **No change** | Existing fields (`intent, mode, skills, tools, confidence, reason`) are sufficient for Phase 2's validation scope. |
+| `SkillRegistry.java` | **Modify** | Add `@Component`; fix `load()` to glob `.claude/skills/<name>/SKILL.md` instead of `.claude/skills/*.md` (ADR-0001 explicitly flags this as broken against current layout); no change to its parsing/record shape otherwise. |
+| `ModeRegistry.java` | **Modify** | Add `@Component`; verify its existing glob against `.claude/modes/*.md` still matches (this layout hasn't moved, unlike skills) — confirm during Work Package 2, no code change expected beyond the bean annotation. |
+| `RoutingPlanValidator.java` | **New** | Consumes `RouterResponse` + `SkillRegistry` + `ModeRegistry`; produces `ExecutionPlan` (new small record: `resolvedSkillName`, `resolvedModeName`, `toolNames`, `belowConfidenceThreshold: boolean`). Encodes the low-confidence and unknown-skill/mode policies (see §7 Acceptance Criteria) that today live nowhere. |
+| `ExecutionPlan.java` | **New** | Simple record, no behavior — output type of `RoutingPlanValidator`, input type consumed by `ContextBuilder`/`AgenticLoopService`. |
+| `AgenticLoopService.java` | **Modify (narrow)** | Replace direct reads of `routerResponse.skills()/mode()/tools()/confidence()` (lines 120-123, 176-181, 292-295, 335-339 per discovery findings) with reads of the new `ExecutionPlan` returned by `RoutingPlanValidator`. The Anthropic client call, loop structure, `MAX_ITERATIONS`, `MemorySummarizer` usage are untouched. |
+| `ContextBuilder.java` | **Modify (additive)** | Add a method to accept `ExecutionPlan` and inject the resolved `SkillDefinition`/`ModeDefinition` **body text** (not just the label) into the system prompt, alongside the existing org-rules/guardrails layers. `MAX_CONTEXT_CHARS` guard logic reused unchanged — this is the fix for the "skill/mode body never reaches the model" gap the Prompt/Governance specialists found. |
+| `ContextLoader.java` | **No change in Phase 2** | The `getOrgRules()` directory-read bug is Phase 0 scope (already flagged, separately trackable) — do not conflate its fix with this work to keep blame attribution clean, per ADR-0001's own reasoning for why registry activation wasn't done in Phase 0. |
+| `ResearchContext.java` | **No change** | Stays quarantined; no producer/consumer exists and none is created in Phase 2. |
+| `OrganizationController.java`, `AgentStreamController.java` | **No change** | Entry-point contracts unaffected — this is the point of "introduce orchestration without replacing existing functionality." |
+
+## 4. Work Breakdown Structure
+
+**WP1 — SkillRegistry repair**
+- Fix `SkillRegistry.load()` glob pattern to `.claude/skills/*/SKILL.md`.
+- Add `@Component`.
+- Unit test: given the current 17 skill directories, assert `SkillRegistry.loadAll()` returns 17 `SkillDefinition`s with non-empty body text.
+- *Depends on:* nothing (isolated class-level fix).
+
+**WP2 — ModeRegistry activation**
+- Add `@Component`.
+- Verify existing glob still resolves `.claude/modes/{plan-mode,execution-mode,review-mode}.md` (layout unchanged since ADR-0001 only flagged skills as broken).
+- Unit test: assert 3 `ModeDefinition`s load with expected `name`/`type` fields.
+- *Depends on:* nothing (isolated), can run parallel to WP1.
+
+**WP3 — `RoutingPlanValidator` + `ExecutionPlan`**
+- Define `ExecutionPlan` record.
+- Implement validator: given a `RouterResponse`, look up `resolvedSkillName` against `SkillRegistry` (unknown → policy-defined default), `resolvedModeName` against `ModeRegistry` (unknown → default mode), apply confidence-threshold policy for `toolNames`.
+- Unit tests covering: exact match, unknown skill name, unknown mode name, confidence at/above/below threshold, empty `skills()`/`tools()` lists from `RouterResponse`.
+- *Depends on:* WP1, WP2 (needs both registries as collaborators — can be built against mocks first, integrated after).
+
+**WP4 — `ContextBuilder` extension**
+- Add overload accepting `ExecutionPlan`; inject resolved skill/mode body text as new context layers, respecting `MAX_CONTEXT_CHARS`.
+- Unit test: assert injected body text appears in built context; assert oversized skill body still trips `exceedsSafeLimit()`.
+- *Depends on:* WP1, WP2 (needs real `SkillDefinition`/`ModeDefinition` shapes), WP3 (consumes `ExecutionPlan`, not raw registries, to keep `ContextBuilder` decoupled from routing logic).
+
+**WP5 — `AgenticLoopService` integration**
+- Replace the four `routerResponse.*()` read sites with `executionPlan.*()` reads.
+- No change to loop control flow, tool dispatch, or `MemorySummarizer` usage.
+- Integration test: full `generateReply()` call with a stubbed `RouterService` returning a known skill/mode, assert the system prompt sent to the (mocked) Anthropic client contains the skill body.
+- *Depends on:* WP3, WP4.
+
+**WP6 — Streaming path parity**
+- Apply the same `ExecutionPlan` substitution to `AgentStreamController`'s duplicated loop (per discovery report, it mirrors `AgenticLoopService`'s logic at lines ~292-295, 333-339).
+- *Depends on:* WP5 (reuse whatever pattern WP5 establishes; do not diverge the two loops further than they already are).
+
+**Dependency graph:**
+```
+WP1 ─┐
+     ├─▶ WP3 ─▶ WP4 ─▶ WP5 ─▶ WP6
+WP2 ─┘
+```
+WP1/WP2 are parallelizable; everything downstream is sequential because each stage's tests need the previous stage's real (not mocked) output to validate integration, per the test strategy below.
+
+## 5. Technical Risks
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| `SkillRegistry` glob fix touches file I/O timing at startup (eager load vs. lazy) — could add latency to app boot if all 17 skills + bodies are read synchronously on every startup | Medium | Low | Load once at startup behind the `@Component` bean, log load duration; if it's non-trivial, make it a `@PostConstruct` with a completion log line rather than blocking bean creation silently |
+| Injecting skill/mode body text into `ContextBuilder` increases system-prompt size, risking more frequent `exceedsSafeLimit()` short-circuits (canned failure responses to end users) | Medium | Medium | Measure actual body sizes for all 17 skills + 3 modes before WP4; if any exceeds a reasonable share of `MAX_CONTEXT_CHARS` (12000), trim/summarize the body at load time in `SkillRegistry`/`ModeRegistry.loadForRoute()`, not per-request |
+| `RoutingPlanValidator`'s "unknown skill/mode" default policy is undefined today — picking the wrong default (e.g., silently falling back to "all tools" like the existing confidence fail-open) reproduces the same fail-open pattern the Governance specialist flagged as a risk | Medium | Medium | Explicit design decision required before WP3 starts (see Acceptance Criteria §7) — this is the one open question this plan cannot resolve unilaterally; flag for sign-off at Review Gate 1 |
+| Two loops (`AgenticLoopService`, `AgentStreamController`) duplicate this integration — WP6 risks copy-paste drift if not done carefully | Medium | Low | Extract the `ExecutionPlan`-consumption logic into a small shared private/package-private helper used by both, rather than reimplementing inline twice |
+| Scope creep into Phase 3 (adding `primaryAgent`/`secondaryAgents` fields "while we're in there") | Medium | Medium | Explicitly out of scope per §1 — enforce via Review Gate 1 sign-off on scope before WP3 begins |
+
+## 6. Test Strategy
+
+- **Unit level:** each new/modified class (WP1-WP4) gets isolated unit tests as listed in the WBS, using the real `.claude/skills/`/`.claude/modes/` directories as test fixtures (not mocks) where feasible, since the whole point of WP1/WP2 is verifying real file-layout compatibility.
+- **Integration level (WP5-WP6):** `AgenticLoopService`/`AgentStreamController` tests with a stubbed `RouterService` (mock, since it makes a real LLM call today) but real `SkillRegistry`/`ModeRegistry`/`RoutingPlanValidator`/`ContextBuilder` — verifies the wiring end-to-end without needing live Anthropic API calls.
+- **Regression suite:** re-run any existing tests covering `AgenticLoopService`'s current behavior (tool narrowing at confidence ≥ 0.75, loop iteration cap, `MemorySummarizer` trigger) unchanged — Phase 2 must not alter these behaviors, only what feeds into them.
+- **Manual verification:** one live smoke test per skill (17) and mode (3) hitting `/api/organization/generate-reply` with prompts designed to route to each, confirming (via the per-request `logs/final-context-*.txt` audit file that `ContextBuilder` already writes) that the correct skill/mode body appears in the assembled context.
+
+## 7. Acceptance Criteria
+
+- [ ] `SkillRegistry.loadAll()` returns all 17 current skills with non-empty bodies (proves the glob fix works against the real `<name>/SKILL.md` layout).
+- [ ] `ModeRegistry.loadAll()` returns all 3 modes with non-empty bodies.
+- [ ] `RoutingPlanValidator` has an explicit, documented policy for: unknown skill name, unknown mode name, and confidence below threshold — each policy decided and signed off at Review Gate 1, not left as an implicit code default.
+- [ ] `AgenticLoopService`'s existing tool-narrowing behavior (confidence ≥ 0.75) is preserved byte-for-byte in test assertions before/after the `ExecutionPlan` substitution.
+- [ ] System prompt sent to the Anthropic client (verifiable via the existing `logs/final-context-*.txt` audit dump) contains the resolved skill's and mode's actual body text, not just the label string — closes the gap identified in the discovery report.
+- [ ] No change to `OrganizationController`, `AgentStreamController`, or `RouterService`/`ToolRouter` public signatures — "introduce without replacing" is verifiable via an unchanged public API surface.
+- [ ] `ContextBuilder.exceedsSafeLimit()` guard still fires correctly with the added context layers (tested with a deliberately oversized skill body fixture).
+
+## 8. Review Gates
+
+**Gate 1 — Design sign-off (before WP3 starts):** Resolve the "unknown skill/mode + low-confidence" policy question (Technical Risks row 3) explicitly with the team — this is a product/policy decision, not an engineering one, and blocks `RoutingPlanValidator`'s implementation.
+
+**Gate 2 — Registry repair review (after WP1+WP2, before WP3 integrates them):** Confirm `SkillRegistry`/`ModeRegistry` load real content correctly against the current `.claude/` layout, and confirm no unexpected startup latency, before anything downstream depends on them.
+
+**Gate 3 — Context-size impact review (after WP4, before WP5):** Review actual measured system-prompt sizes with skill/mode bodies injected across all 17×3 combinations; confirm `MAX_CONTEXT_CHARS`/summarization behavior is acceptable before wiring into the live loop.
+
+**Gate 4 — Integration/regression sign-off (after WP5, before WP6):** Confirm the full existing `AgenticLoopService` regression suite passes unchanged, and the new integration test demonstrates skill/mode body injection working end-to-end, before duplicating the pattern into the streaming path.
+
+**Gate 5 — Pre-merge review (after WP6):** Final review of both loops' parity, `logs/final-context-*.txt` manual smoke-test evidence for all 17 skills/3 modes, and explicit confirmation that no Phase 3 scope (agent registry, multi-agent dispatch, `primaryAgent`/`secondaryAgents`) was introduced.
+
+## 9. Rollback Strategy
+
+- Every WP is additive or isolated to a single class's internals — no shared-state migrations, no data schema changes, no removed public methods. Rollback at any WP boundary is a straightforward revert of that WP's commit(s).
+- `RoutingPlanValidator`/`ExecutionPlan` sit strictly between `RouterService` and `ContextBuilder`/`AgenticLoopService` — if a regression is found post-merge, `AgenticLoopService` can be reverted to reading `routerResponse.*()` directly (its pre-Phase-2 code path) without touching `RouterService`, `ToolRouter`, `SkillRegistry`, or `ModeRegistry`, since those remain functionally valid standalone components either way.
+- Because `SkillRegistry`/`ModeRegistry` are marked `@Deprecated` per ADR-0001, de-quarantining them (removing `@Deprecated`, adding `@Component`) is itself a reversible annotation change — reverting WP1/WP2 restores the exact quarantined state ADR-0001 describes today, with no data loss (the classes were never deleted).
+- No feature flag is proposed: per project guidance, avoid backwards-compatibility shims/flags when a direct revert is sufficient — and here it is, since nothing downstream of `AgenticLoopService` (controllers, Anthropic client usage, response contracts) changes.
+
+---
+
+**Explicitly not addressed here (Phase 3, per the discovery report's migration plan):** `AgentRegistry`, `primaryAgent`/`secondaryAgents`/`contexts` schema extension, multi-agent parallel dispatch, result aggregation/synthesis, `getOrgRules()` bug fix (Phase 0, separately tracked), model-selection unification (Phase 0), and the 4 orphaned HR business skills' scope decision (still open per the discovery report — should be resolved before or during this Phase 2 work since `SkillRegistry.loadAll()` will surface them once repaired, and `RoutingPlanValidator` needs to know whether they're valid routing targets).

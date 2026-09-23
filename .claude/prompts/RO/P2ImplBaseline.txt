@@ -1,0 +1,111 @@
+# Phase 2 Implementation Baseline
+
+Source of truth for Phase 2 implementation. Supersedes the Technical Design and Critical Review documents where they conflict — this document resolves all four P0 items raised in the Critical Review.
+
+## P0 Resolutions
+
+**1. F1 — ExecutionPlan discard problem**
+Resolved by moving the "classify → validate → build context → narrow tools" sequence entirely into the orchestrator/validator path, and making `AgenticLoopService` consume an already-resolved `ExecutionPlan` rather than deriving its own. The existing `generateReply(prompt, department)` internals (lines 120–157: `intentRouterService.classify()`, `contextBuilder.buildContext()`, `confidencePolicy.shouldNarrowTools()`) are **not duplicated in a second path** — they are relocated to `RoutingPlanValidatorImpl`, which now owns confidence-based tool narrowing (this also resolves the F2 `ConfidencePolicy` duplication noted in the Critical Review: there is one confidence decision, made once, by one class). By the time `ExecutionPlan` reaches `AgenticLoopService`, `toolNames` is already the final narrowed list — no second confidence check occurs downstream.
+
+**2. F8 — AgenticLoopService overload strategy**
+`generateReply(String prompt, String selectedDepartment)` is left **untouched**, preserving `OrganizationController`'s current direct-call path and its streaming variant. A new overload is added:
+```
+generateReply(String prompt, String selectedDepartment, ExecutionPlan plan, String systemContext)
+```
+This overload skips classification and context-building entirely — it takes `plan.toolNames()`/`plan.resolvedSkillName()`/`plan.resolvedModeName()` and the pre-built `systemContext` as given, and runs only the iteration loop (lines 163+: message building, tool dispatch, Anthropic call). This is additive, not a signature change — zero risk to existing call sites, and gives `DeterministicOrchestrator` a real, non-redundant seam into the loop.
+
+**3. SkillRegistry domain contamination**
+Resolved via configuration, not hardcoded names in Java (keeps it data-driven, consistent with the F4 concern about defaults living in code). `application.yml` gets a new `claude.skills.domain-allowlist` list (`employee-search`, `org-comparison`, `manager-insights`, `workforce-analytics`). `SkillRegistryImpl.load()` (repaired to target `.claude/skills/<name>/SKILL.md` per ADR-0001) filters its result set against this allowlist before exposing anything through `findByName`/`findAll`. The 12 meta-discovery skills remain on disk, untouched, simply invisible to this registry. Adding a new HR skill later means one config-list edit, not a code change.
+
+**4. RouterResponse / RoutingDecision shape verification**
+Resolved by design, not left as an open question: `ToolRouter.classify(prompt)` is changed to construct and return `RouterResponse` directly (`intent="fallback-keyword-match"`, `source=KEYWORD_FALLBACK`), so `RouterService.classify()` returns exactly one type on both the LLM and fallback paths. `RoutingDecision` is marked `@Deprecated` pointing at this baseline document — quarantined, not deleted, matching the precedent ADR-0001 already set for `ModeRegistry`/`SkillRegistry`. `RoutingPlanValidator.validate(RouterResponse)` is therefore guaranteed a single, verified input shape.
+
+## Updated Architecture Diagram
+
+```mermaid
+flowchart TB
+    C[OrganizationController] --> O[DeterministicOrchestratorImpl]
+    O --> RS[RouterService.classify]
+    RS -->|LLM path| RR1[RouterResponse]
+    RS -->|fallback| TR[ToolRouter.classify] --> RR2[RouterResponse]
+    RR1 & RR2 --> V[RoutingPlanValidatorImpl]
+    V --> AR[(AgentRegistry)]
+    V --> SR[(SkillRegistry — domain-filtered)]
+    V --> MR[(ModeRegistry)]
+    V --> EP[ExecutionPlan — tools already narrowed]
+    EP --> AE[PrimaryAgentExecutor]
+    AE --> CB[ContextBuilder.buildContext]
+    CB --> AL2["AgenticLoopService.generateReply(prompt, dept, plan, systemContext) — NEW overload"]
+    AL2 --> ANT[Anthropic SDK loop]
+    AL2 --> AER[AgentExecutionResult]
+    AER --> O
+    O --> RESP[AgentReplyResponse]
+
+    C -.->|unchanged direct path, feature-flagged| AL1["AgenticLoopService.generateReply(prompt, dept) — EXISTING, untouched"]
+```
+
+The dotted edge marks the existing direct path, retained for rollback (see WBS Gate 4) and for the streaming endpoint, which is out of Phase 2 scope.
+
+## Updated Class Responsibilities
+
+| Class | Responsibility | Change from prior design |
+|---|---|---|
+| `DeterministicOrchestratorImpl` | Coordinates classify → validate → execute → assemble response. Owns no routing or confidence logic itself. | Unchanged from Technical Design |
+| `RoutingPlanValidatorImpl` | Resolves `RouterResponse` → `ExecutionPlan`; **now owns confidence-based tool narrowing** (absorbs `ConfidencePolicy`'s decision — `ConfidencePolicy` becomes a pure predicate called from here, not from `AgenticLoopService`); resolves default agent/skill/mode from registry data, not hardcoded branches | Absorbed confidence narrowing (resolves F2); defaults sourced from registry metadata (resolves F4) |
+| `AgentRegistry` / `AgentRegistryImpl` | Loads `.claude/agents/*.agent.md` into `AgentDefinition`; exposes a designated default agent via `AgentDefinition.isDefault` | Unchanged |
+| `SkillRegistry` / `SkillRegistryImpl` | Loads `.claude/skills/<name>/SKILL.md`; **filters by `claude.skills.domain-allowlist`** before exposing results | Domain filter added (resolves contamination) |
+| `ModeRegistry` / `ModeRegistryImpl` | Loads `.claude/modes/*.md` into `ModeDefinition` | Unchanged |
+| `PrimaryAgentExecutor` | Builds `systemContext` via `ContextBuilder`, then calls the **new** `AgenticLoopService.generateReply(prompt, dept, plan, systemContext)` overload | Now calls the new overload, not the existing 2-arg method (resolves F1/F8) |
+| `AgenticLoopService` | **Existing 2-arg `generateReply` unchanged** (self-contained classify+build+loop, used by the legacy direct path). **New 4-arg overload** added: skips classify/build, runs only the iteration loop against a supplied plan + context | Additive overload only (resolves F8) |
+| `ToolRouter` | Fallback keyword classifier; **now returns `RouterResponse` directly** instead of `RoutingDecision` | Return type changed (resolves shape verification) |
+| `RoutingDecision` | Deprecated, quarantined, kept for reference per ADR-0001 precedent | Retired from active use |
+| `ConfidencePolicy` | Pure predicate (`shouldNarrowTools(RouterResponse)`); called once, from `RoutingPlanValidatorImpl` | Call site moved, logic unchanged |
+
+## Updated Dependency Graph
+
+```
+registry/  (AgentRegistry, SkillRegistry[+domain filter], ModeRegistry)
+    │  no dependencies on orchestration/ or service/
+    ▼
+orchestration/
+    DeterministicOrchestratorImpl
+        ├─▶ service/RouterService ─▶ tool/ToolRouter (returns RouterResponse)
+        ├─▶ orchestration/RoutingPlanValidatorImpl ─▶ registry/* , tool/ConfidencePolicy
+        └─▶ orchestration/PrimaryAgentExecutor
+                ├─▶ config/ContextBuilder ─▶ config/ContextLoader
+                └─▶ service/AgenticLoopService.generateReply(prompt, dept, plan, ctx)   [NEW overload — no back-call into RouterService/ContextBuilder]
+
+controller/OrganizationController
+    ├─▶ orchestration/DeterministicOrchestrator   (new path)
+    └─▶ service/AgenticLoopService.generateReply(prompt, dept)   [EXISTING 2-arg — untouched, feature-flag fallback]
+```
+
+No cycles. `service/AgenticLoopService`'s new overload has **no outbound dependency on `orchestration/` or `registry/`** — it only consumes `ExecutionPlan` (a `model/` record), so `service/` still doesn't depend upward on `orchestration/`. This is what makes F1's fix additive rather than a restructuring: `AgenticLoopService` gained one new method, not a new dependency edge.
+
+## Updated Work Breakdown Structure
+
+| WP | Scope | Depends on | Review Gate |
+|---|---|---|---|
+| **WP1** | `AgentRegistry`, `SkillRegistry` (repaired glob + domain allowlist config), `ModeRegistry` — interfaces + impls, unit tests against fixture `.claude/*` files | None | **Gate 1**: registry unit tests pass against real `.claude/agents`, `.claude/skills`, `.claude/modes` trees; domain allowlist excludes all 12 meta-discovery skills |
+| **WP2** | Retire `RoutingDecision` usage: `ToolRouter.classify()` returns `RouterResponse`; deprecate `RoutingDecision` | None (independent of WP1) | **Gate 2**: `RouterService.classify()` returns identical type on both LLM and fallback paths — verified by a test that forces the fallback branch |
+| **WP3** | `ExecutionPlan`, `ExecutionContext`, `AgentExecutionResult`, `RoutingSource` — domain models only | WP1, WP2 (needs final `RouterResponse` shape and registry types) | **Gate 3**: models reviewed for field completeness against WP4/WP5 consumers |
+| **WP4** | `RoutingPlanValidatorImpl` — absorbs `ConfidencePolicy` call, registry-backed defaults, produces `ExecutionPlan` with pre-narrowed `toolNames` | WP1, WP2, WP3 | **Gate 4**: unit test proves `ExecutionPlan.toolNames` matches what `ConfidencePolicy.shouldNarrowTools` would have produced for equivalent input — parity check against legacy behavior |
+| **WP5** | `AgenticLoopService` new 4-arg overload (additive) | WP3 | **Gate 5**: existing 2-arg `generateReply` test suite still passes unmodified (regression guard); new overload test proves it makes zero calls to `intentRouterService.classify()` or `contextBuilder.buildContext()` — the direct check that F1 is actually closed |
+| **WP6** | `PrimaryAgentExecutor`, `DeterministicOrchestratorImpl` — wiring | WP4, WP5 | **Gate 6**: integration test with mocked Anthropic client asserts exactly one `classify()` call per request end-to-end (closes F1/F9 together) |
+| **WP7** | `OrganizationController` wiring behind a feature flag (`claude.orchestration.deterministic-enabled`, default `false`) | WP6 | **Gate 7**: flag off → byte-identical behavior to current production path (rollback verification); flag on → new path produces equivalent replies on a fixed prompt set |
+
+**Rollback strategy (unchanged from prior plan, now reinforced by WP7's flag):** disabling `claude.orchestration.deterministic-enabled` reverts to the existing 2-arg `generateReply` path with no code rollback required, since that path was never modified.
+
+## Updated Acceptance Criteria
+
+1. `AgenticLoopService.generateReply(String, String)` — existing signature — has zero behavioral change; its existing test suite passes unmodified.
+2. A single request through the new orchestrated path triggers **exactly one** `RouterService.classify()` call, verifiable by mock-invocation count in an integration test (WP6 Gate 6). This is the direct, testable closure of F1.
+3. `SkillRegistry.findAll()` never returns any of the 12 architecture-discovery meta-skills (`architecture`, `runtime`, `config`, `governance`, `prompt`, `skill`, `synthesiser`, `tool`, `claude`, `routing`, `security`, `review`), verified by an explicit exclusion-list test.
+4. `RouterService.classify()` returns `RouterResponse` on both the LLM-success path and the keyword-fallback path — verified by a test that forces `RouterService`'s Anthropic call to throw and asserts the returned type and `source=KEYWORD_FALLBACK`.
+5. `RoutingDecision` has zero new call sites introduced by Phase 2 work (grep-verified at Gate 2 and again at final review).
+6. With `claude.orchestration.deterministic-enabled=false`, `/api/organization/generate-reply` output is unchanged from pre-Phase-2 behavior on a fixed regression prompt set.
+7. With the flag `true`, the same regression prompt set produces replies with equivalent tool selections and skill/mode resolution to the legacy path (semantic equivalence, not byte-identical, since the routing computation moved but shouldn't change outcomes).
+8. `RoutingPlanValidatorImpl`'s default-agent/skill/mode resolution is driven by registry data (`AgentDefinition.isDefault`, an equivalent flag on `SkillDefinition`/`ModeDefinition`, or an allowlist config) — no agent/skill/mode name is hardcoded in validator source beyond the allowlist config key itself.
+
+---
+This baseline is implementation-ready for WP1–WP7. Say if you'd like it written to `docs/adr/` or `docs/phase2-baseline.md` as a persisted file — nothing has been written to disk yet, consistent with this entire engagement having been analysis/design only so far.

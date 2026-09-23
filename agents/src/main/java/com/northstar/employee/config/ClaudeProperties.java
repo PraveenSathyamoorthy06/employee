@@ -13,7 +13,8 @@ public record ClaudeProperties(
     String rulesVersion,
     OrgRules orgRules,
     Validation validation,
-    Router router) {
+    Router router,
+    Skills skills) {
 
   /**
    * Kill switch for the Phase 0 Work Item 1 getOrgRules() directory-loading fix. Defaults to
@@ -52,6 +53,22 @@ public record ClaudeProperties(
     }
   }
 
+  /**
+   * Phase 2 WP1 config: domain scope for {@code SkillRegistry}. `.claude/skills/` also holds the
+   * 12 architecture-discovery meta-skills (see {@code catalog/skills.md}); this allowlist keeps
+   * those out of anything the HR-runtime registry exposes, without hardcoding skill names in
+   * Java. Defaults to the four existing Northstar HR business skills, so leaving
+   * {@code claude.skills.domain-allowlist} unset changes nothing.
+   */
+  public record Skills(List<String> domainAllowlist) {
+    public Skills {
+      domainAllowlist =
+          (domainAllowlist == null || domainAllowlist.isEmpty())
+              ? List.of("employee-search", "org-comparison", "manager-insights", "workforce-analytics")
+              : List.copyOf(domainAllowlist);
+    }
+  }
+
   public ClaudeProperties {
     model = (model == null || model.isBlank()) ? "claude-opus-5" : model;
     models = (models == null || models.isEmpty()) ? List.of("claude-opus-5") : List.copyOf(models);
@@ -78,5 +95,6 @@ public record ClaudeProperties(
                 validation.enabled(),
                 (validation.mode() == null || validation.mode().isBlank()) ? "warn-only" : validation.mode());
     router = (router == null) ? new Router(null, null, null, null, 0) : router;
+    skills = (skills == null) ? new Skills(null) : skills;
   }
 }

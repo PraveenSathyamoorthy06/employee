@@ -107,6 +107,10 @@ mode_defaults:
 - They apply to frontend JS under bot/src/**/*.js and bot/src/**/*.jsx.
 
 ## Registry activation status
-- `ModeRegistry`, `SkillRegistry`, and `ResearchContext` in the Java backend are quarantined
-  (deprecated, not deleted, not wired) as of Phase 0. See docs/adr/0001-mode-skill-registry-activation.md
-  for rationale and the conditions under which they should be revisited.
+- `ModeRegistry` and `SkillRegistry` in the Java backend were activated in Phase 2 WP1: both are
+  wired `@Component`s loading `.claude/modes/*.md` and `.claude/skills/<name>/SKILL.md` respectively
+  (the latter filtered by `claude.skills.domain-allowlist`). A new `AgentRegistry` loads
+  `.claude/agents/*.agent.md`. None of the three are wired into routing/orchestration yet — that is
+  Phase 2 WP4/WP6 scope.
+- `ResearchContext` remains quarantined (deprecated, not deleted, not wired).
+- See docs/adr/0001-mode-skill-registry-activation.md for rationale and history.

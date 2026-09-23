@@ -63,6 +63,20 @@ claude:
     # modes-path: "../.claude/modes"
     # skills-path: "../.claude/skills"
     # confidence-threshold: 0.75  # exact value previously hardcoded in AgenticLoopService
+  skills:
+    # Phase 2 WP1 SkillRegistry domain allowlist. .claude/skills/ also holds the 12
+    # architecture-discovery meta-skills; this keeps SkillRegistry.findAll() scoped to the
+    # Northstar HR business skills only. Left commented out, behavior is unchanged (these are
+    # exactly the defaults baked into ClaudeProperties.Skills).
+    # This block is illustrative only — it exists so an operator can see and override the
+    # allowlist without reading ClaudeProperties.Skills; ClaudeProperties.Skills's own defaults
+    # already compile in the exact same four names, so nothing depends on this file setting them
+    # (WP1 Architecture Review Future Enhancement #3).
+    # domain-allowlist:
+    #   - employee-search
+    #   - org-comparison
+    #   - manager-insights
+    #   - workforce-analytics
 
 app:
   # Explicit path base for resolving relative claude.*-path values, replacing the previous

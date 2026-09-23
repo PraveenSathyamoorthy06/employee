@@ -57,7 +57,7 @@ class StartupValidatorTest {
     ClaudeProperties properties =
         new ClaudeProperties(
             null, null, null, orgFile.toString(), projectFile.toString(), null, null,
-            new ClaudeProperties.Validation(true, "strict"), null);
+            new ClaudeProperties.Validation(true, "strict"), null, null);
     StartupValidator validator = new StartupValidator(properties, new AppProperties(null), new MockEnvironment());
 
     assertDoesNotThrow(validator::validate);
@@ -66,6 +66,6 @@ class StartupValidatorTest {
   private ClaudeProperties properties(String orgRulesPath, boolean validationEnabled, String mode) {
     return new ClaudeProperties(
         null, null, null, orgRulesPath, orgRulesPath, null, null,
-        new ClaudeProperties.Validation(validationEnabled, mode), null);
+        new ClaudeProperties.Validation(validationEnabled, mode), null, null);
   }
 }
